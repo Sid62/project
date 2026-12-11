@@ -1,0 +1,120 @@
+{
+  "stage": "ppo",
+  "training_attempt": 2,
+  "best_iteration": 0,
+  "total_iterations": 40,
+  "episodes_per_iter": 24,
+  "hidden_dim": 64,
+  "hyperparameters": {
+    "gamma": 0.99,
+    "gae_lambda": 0.95,
+    "clip_eps": 0.2,
+    "lr": 0.0002,
+    "entropy_coef_start": 0.01,
+    "entropy_coef_end": 0.0,
+    "value_coef": 0.5,
+    "max_grad_norm": 0.5,
+    "epochs": 4,
+    "minibatch_size": 256,
+    "target_kl": 0.02,
+    "kl_ref_coef": 0.15
+  },
+  "thresholds_hash": "0e20b7f259227b31",
+  "train_seeds_range": [
+    1001,
+    3999
+  ],
+  "val_seeds_range": [
+    5001,
+    5030
+  ],
+  "val_summary": {
+    "mean_ppo_success": 87.75888888888888,
+    "mean_rule_success": 87.75888888888888,
+    "mean_delta_pp": 0.0,
+    "mean_ppo_cloud_calls": 2.1999999999999997,
+    "mean_ppo_switches": 5.3999999999999995,
+    "by_scenario": {
+      "logistics": {
+        "ppo_success": 91.10999999999997,
+        "rule_success": 91.10999999999997,
+        "delta_pp": 0.0,
+        "ppo_switches": 5.133333333333334,
+        "rule_switches": 5.133333333333334,
+        "ppo_cloud_calls": 2.1333333333333333,
+        "rule_cloud_calls": 2.1333333333333333
+      },
+      "inspection": {
+        "ppo_success": 85.83333333333333,
+        "rule_success": 85.83333333333333,
+        "delta_pp": 0.0,
+        "ppo_switches": 5.366666666666666,
+        "rule_switches": 5.2,
+        "ppo_cloud_calls": 2.1666666666666665,
+        "rule_cloud_calls": 2.1666666666666665
+      },
+      "search_rescue": {
+        "ppo_success": 86.33333333333333,
+        "rule_success": 86.33333333333333,
+        "delta_pp": 0.0,
+        "ppo_switches": 5.7,
+        "rule_switches": 5.7,
+        "ppo_cloud_calls": 2.3,
+        "rule_cloud_calls": 2.3
+      }
+    }
+  },
+  "git_hash": "16d0c07",
+  "promoted": true,
+  "feature_version": 1,
+  "obs_dim": 17,
+  "obs_norm": {
+    "dim": 17,
+    "mean": [
+      0.5749267929669731,
+      0.5751382144275811,
+      0.00011190970150350649,
+      0.5512674759046317,
+      0.5985990524055471,
+      0.5749910631389316,
+      0.46534611358088707,
+      0.34378587004404504,
+      0.5689797915076426,
+      0.8824087528364637,
+      0.22832591457853962,
+      0.4315186740025377,
+      0.47139033610121567,
+      0.0996775498242496,
+      0.2214657119082202,
+      0.11500893530135349,
+      -0.035008935476184055
+    ],
+    "var": [
+      0.03377896422837169,
+      0.031292391550223383,
+      0.00034698410746251203,
+      0.03403222179411481,
+      0.03221834757437758,
+      0.03320506933445039,
+      0.06752947067524193,
+      0.009135402039285975,
+      0.24524179060122997,
+      0.06151770424301334,
+      0.03326527148095552,
+      0.10246284773558828,
+      0.07857061093051615,
+      0.006962263052724089,
+      0.009361673449340762,
+      0.033205068616515614,
+      0.03320506856982545
+    ],
+    "count": 44687.0001
+  },
+  "gate_checks": {
+    "official_no_regression": true,
+    "extended_non_inferior": true,
+    "no_cost_explosion": true,
+    "shield_integrity": true,
+    "determinism": true
+  }
+}

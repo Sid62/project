@@ -1,0 +1,5 @@
+config: B2
+scenario: inspection
+profile: oscillatory
+seed: 0
+max_steps: 200

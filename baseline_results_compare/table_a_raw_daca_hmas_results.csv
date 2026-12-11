@@ -1,0 +1,7 @@
+Scenario,Network Profile,Success Rate (%),Physical Steps (Ticks),Cloud API Calls,Device API Calls,Total API Calls,Cloud Tokens,Device Tokens,Total Tokens,Computation Time (s),Memory (Colab Limit MB)
+Inspection,Oscillatory,85.00 ± 5.59,200.00 ± 0.00,40.00 ± 73.97,92.60 ± 66.64,132.60 ± 139.45,N/A,N/A,35543.80 ± 43769.73,4.45 ± 1.13,12288.00 ± 0.00
+Inspection,Stable,82.50 ± 24.37,170.60 ± 26.96,63.20 ± 115.32,50.00 ± 51.78,113.20 ± 164.13,N/A,N/A,35997.00 ± 59085.15,3.62 ± 1.82,12288.00 ± 0.00
+Logistics,Oscillatory,90.00 ± 14.91,165.60 ± 43.67,12.80 ± 12.13,54.40 ± 21.42,67.20 ± 30.48,N/A,N/A,11481.60 ± 5859.33,1.84 ± 0.34,12288.00 ± 0.00
+Logistics,Stable,66.67 ± 20.41,200.00 ± 0.00,44.80 ± 86.83,37.40 ± 39.31,82.20 ± 125.35,N/A,N/A,20418.60 ± 34878.82,2.46 ± 0.64,12288.00 ± 0.00
+Search & Rescue,Oscillatory,92.00 ± 4.47,179.00 ± 46.96,4.80 ± 1.79,71.40 ± 37.14,76.20 ± 38.91,N/A,N/A,22010.80 ± 9866.83,6.68 ± 1.96,12288.00 ± 0.00
+Search & Rescue,Stable,88.00 ± 13.04,160.40 ± 56.61,5.60 ± 3.58,28.80 ± 17.67,34.40 ± 20.44,N/A,N/A,8627.40 ± 2825.35,5.88 ± 2.37,12288.00 ± 0.00
