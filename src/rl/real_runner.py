@@ -148,6 +148,8 @@ def extract_llm_verification(
             "device_api_calls": int(u.device_api_calls),
             "structured_requests": int(u.structured_requests),
             "structured_provider_successes": int(u.structured_provider_successes),
+            "structured_retries": int(getattr(u, "structured_retries", 0)),
+            "structured_failures": int(getattr(u, "structured_failures", 0)),
             "decompose_requests": int(u.decompose_requests),
             "decompose_fallbacks": int(u.decompose_fallbacks),
             "form_coalitions_requests": int(u.form_coalitions_requests),
@@ -206,6 +208,8 @@ def extract_llm_verification(
         "experience_reuse_hits": int(metrics_dict.get("experience_reuse_hits", 0)),
         "structured_requests": int(du.structured_requests),
         "structured_provider_successes": int(du.structured_provider_successes),
+        "structured_retries": int(getattr(du, "structured_retries", 0)),
+        "structured_failures": int(getattr(du, "structured_failures", 0)),
         "decompose_requests": int(du.decompose_requests),
         "decompose_fallbacks": int(du.decompose_fallbacks),
         "form_coalitions_requests": int(du.form_coalitions_requests),
@@ -214,6 +218,7 @@ def extract_llm_verification(
         "fallback_rate_vs_device_calls": fallback_rate_vs_device_calls,
         "operation_counts": {k: int(v) for k, v in du.operation_counts.items()},
         "operation_fallbacks": {k: int(v) for k, v in du.operation_fallbacks.items()},
+        "structured_events": list(getattr(du, "structured_events", [])),
         "domain_breakdown": domain_breakdown,
     }
 
@@ -302,6 +307,8 @@ def run_real_episode(
             dc.config["use_mock"] = False
             dc.config["cache_responses"] = False
             dc.config["cache_dir"] = str(cache_dir)
+            dc.config["strict_real_llm"] = True
+            dc.config["max_fallback_rate"] = threshold
             dc.config.setdefault("device", {})["provider"] = device_provider
             dc.config["device"]["model"] = device_model
             dc.config["device"]["base_url"] = vllm_url

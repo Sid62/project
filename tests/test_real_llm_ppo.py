@@ -448,10 +448,10 @@ def test_parse_fallback_policy_and_attribution(monkeypatch, tmp_path):
             return ("NOT VALID JSON AT ALL", 25, 12, 37, True)
         return _fake_vllm_call(self, prompt)
 
-    # Strict default (max_fallback_rate=0.0) must reject parse-fallback episode
+    # Strict default (max_fallback_rate=0.0) must fail directly on retry exhaustion via ExperimentFailed (no heuristic fallback)
     with patch.object(CloudLLMClient, "_api_call", side_effect=_fake_cloud_api), \
          patch.object(DeviceLLMClient, "_vllm_call", side_effect=_vllm_with_one_decompose_fallback, autospec=True):
-        with pytest.raises(RuntimeError, match="Strict real-LLM invariant violated"):
+        with pytest.raises(ExperimentFailed) as exc_info:
             run_real_episode(
                 config_name="A5",
                 scenario="logistics",
@@ -459,6 +459,10 @@ def test_parse_fallback_policy_and_attribution(monkeypatch, tmp_path):
                 max_steps=20,
                 max_fallback_rate=0.0,
             )
+    assert exc_info.value.report.domain == "uav"
+    assert exc_info.value.report.operation == "decompose"
+    assert exc_info.value.report.retry_count == 2
+    assert "NOT VALID JSON AT ALL" in (exc_info.value.report.response_preview or "")
 
     # Bounded opt-in threshold accepts the run as REAL_WITH_PARSE_FALLBACKS (never VALID)
     with patch.object(CloudLLMClient, "_api_call", side_effect=_fake_cloud_api), \

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -81,12 +82,15 @@ class DeviceLLMUsage:
     provider_failures: int = 0
     structured_requests: int = 0
     structured_provider_successes: int = 0
+    structured_retries: int = 0
+    structured_failures: int = 0
     decompose_requests: int = 0
     decompose_fallbacks: int = 0
     form_coalitions_requests: int = 0
     form_coalitions_fallbacks: int = 0
     operation_counts: dict[str, int] = field(default_factory=dict)
     operation_fallbacks: dict[str, int] = field(default_factory=dict)
+    structured_events: list[dict[str, Any]] = field(default_factory=list)
 
     def record_measured_tokens(self, prompt_tokens: int, completion_tokens: int, total_tokens: int | None = None) -> None:
         tot = total_tokens if total_tokens is not None else (prompt_tokens + completion_tokens)
@@ -148,12 +152,15 @@ class DeviceLLMUsage:
         self.provider_failures = 0
         self.structured_requests = 0
         self.structured_provider_successes = 0
+        self.structured_retries = 0
+        self.structured_failures = 0
         self.decompose_requests = 0
         self.decompose_fallbacks = 0
         self.form_coalitions_requests = 0
         self.form_coalitions_fallbacks = 0
         self.operation_counts = {}
         self.operation_fallbacks = {}
+        self.structured_events = []
 
 
 @dataclass
@@ -172,14 +179,10 @@ class DeviceLLMClient:
     managed_agent_ids: list[str] = field(default_factory=list)
     node_state: NodeState | None = None
     run_config: Any | None = None
-
-    def __post_init__(self) -> None:
-        if not tracemalloc.is_tracing():
-            tracemalloc.start()
-
-    @property
-    def domain_id(self) -> str:
-        return self.node_id
+    max_structured_retries: int = 2
+    _active_vllm_options: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+    _vllm_json_mode_supported: bool = field(default=True, init=False, repr=False)
+    _last_vllm_finish_reason: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.node_state is None:
@@ -195,6 +198,10 @@ class DeviceLLMClient:
             else:
                 self.managed_agent_ids = [self.node_id]
                 self.node_state.managed_agent_ids = [self.node_id]
+
+    @property
+    def domain_id(self) -> str:
+        return self.node_id
 
     @classmethod
     def for_domain(
@@ -224,7 +231,16 @@ class DeviceLLMClient:
     def set_step(self, step: int) -> None:
         self.current_step = step
 
-    def complete(self, prompt: str, caller: str = "device_complete", coalition_id: int = 0) -> str:
+    def complete(
+        self,
+        prompt: str,
+        caller: str = "device_complete",
+        coalition_id: int = 0,
+        *,
+        json_mode: bool = False,
+        system_prompt: str = "",
+        max_tokens_override: int | None = None,
+    ) -> str:
         self.usage.logical_requests += 1
         proc = psutil.Process(os.getpid())
         rss_before = proc.memory_info().rss
@@ -297,6 +313,13 @@ class DeviceLLMClient:
             model = self.config.get("device", {}).get("model", "unknown")
             start = time.perf_counter()
             is_measured = True
+            self._last_vllm_finish_reason = None
+            prev_opts = getattr(self, "_active_vllm_options", {})
+            self._active_vllm_options = {
+                "json_mode": bool(json_mode),
+                "system_prompt": system_prompt,
+                "max_tokens": max_tokens_override,
+            }
             try:
                 if provider == "vllm":
                     call_res = self._vllm_call(prompt)
@@ -319,10 +342,14 @@ class DeviceLLMClient:
                     simulation_step=step,
                     retry_count=1,
                     exception_type=type(e).__name__,
+                    domain=self.node_id,
+                    operation=caller,
                 )
                 report.log()
                 report.persist()
                 raise ExperimentFailed(report) from e
+            finally:
+                self._active_vllm_options = prev_opts
             elapsed = time.perf_counter() - start
             if is_measured:
                 self.usage.record_measured_tokens(p_tok, c_tok, t_tok)
@@ -410,21 +437,48 @@ class DeviceLLMClient:
     def _vllm_call(self, prompt: str) -> tuple[str, int, int, int, bool]:
         """OpenAI-compatible vLLM server endpoint."""
         device = self.config["device"]
-        base_url = device.get("base_url", "http://127.0.0.1:8000/v1")
+        base_url = device.get("base_url", "http://127.0.0.1:8000/v1").rstrip("/")
         model = device.get("model", "meta-llama/Llama-3.1-8B-Instruct")
-        with httpx.Client(timeout=520.0) as client:
-            resp = client.post(
-                f"{base_url}/chat/completions",
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": device.get("max_tokens", 200),
-                    "temperature": device.get("temperature", 0.1),
-                },
+        opts = getattr(self, "_active_vllm_options", {}) or {}
+        max_tokens = int(opts.get("max_tokens") or device.get("max_tokens", 512))
+        json_mode = bool(opts.get("json_mode", False))
+        sys_prompt = str(opts.get("system_prompt") or "")
+
+        messages: list[dict[str, str]] = []
+        if sys_prompt:
+            messages.append({"role": "system", "content": sys_prompt})
+        elif json_mode:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": "You return strictly valid JSON objects matching the requested schema.",
+                }
             )
+        messages.append({"role": "user", "content": prompt})
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": device.get("temperature", 0.0),
+        }
+        use_response_format = json_mode and bool(getattr(self, "_vllm_json_mode_supported", True))
+        if use_response_format:
+            payload["response_format"] = {"type": "json_object"}
+
+        with httpx.Client(timeout=520.0) as client:
+            resp = client.post(f"{base_url}/chat/completions", json=payload)
+            if use_response_format and resp.status_code in (400, 422):
+                # Older or non-supporting OpenAI-compatible deployments reject response_format;
+                # disable it for this client instance and retry once without it.
+                self._vllm_json_mode_supported = False
+                payload.pop("response_format", None)
+                resp = client.post(f"{base_url}/chat/completions", json=payload)
             resp.raise_for_status()
             data = resp.json()
-            text = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            self._last_vllm_finish_reason = choice.get("finish_reason")
+            text = choice["message"]["content"]
             usage = data.get("usage", {})
             has_usage = bool(usage and "prompt_tokens" in usage)
             p_tok = usage.get("prompt_tokens", len(prompt.split()))
@@ -532,6 +586,434 @@ class DeviceLLMClient:
             return json.dumps({"action": "reallocate", "status": "ok"})
         return json.dumps({"status": "ack"})
 
+    @staticmethod
+    def _sanitize_preview(raw: str | None, max_len: int = 240) -> str:
+        """Create a bounded single-line preview with secret patterns redacted."""
+        if not raw:
+            return ""
+        text = re.sub(r"nvapi-[A-Za-z0-9_\-]+", "nvapi-***", str(raw))
+        text = re.sub(r"sk-[A-Za-z0-9_\-]+", "sk-***", text)
+        text = re.sub(r"(?i)bearer\s+[A-Za-z0-9._\-]+", "Bearer ***", text)
+        text = " ".join(text.split())
+        if len(text) > max_len:
+            return text[: max_len - 3] + "..."
+        return text
+
+    @staticmethod
+    def _looks_truncated_json(text: str) -> bool:
+        """Detect an unclosed JSON container or unterminated string literal."""
+        stack: list[str] = []
+        in_string = False
+        escape = False
+        saw_opener = False
+        for ch in text:
+            if escape:
+                escape = False
+                continue
+            if ch == "\\" and in_string:
+                escape = True
+                continue
+            if ch == '"':
+                if saw_opener:
+                    in_string = not in_string
+                continue
+            if in_string:
+                continue
+            if ch == "{":
+                saw_opener = True
+                stack.append("}")
+            elif ch == "[":
+                saw_opener = True
+                stack.append("]")
+            elif ch in ("}", "]"):
+                if stack and stack[-1] == ch:
+                    stack.pop()
+        return saw_opener and (in_string or bool(stack))
+
+    @classmethod
+    def _scan_json_candidates(cls, text: str) -> list[Any]:
+        """Extract complete top-level JSON objects/arrays via JSONDecoder without greedy brace slicing."""
+        decoder = json.JSONDecoder()
+        candidates: list[Any] = []
+        idx = 0
+        n = len(text)
+        while idx < n:
+            ch = text[idx]
+            if ch in ("{", "["):
+                try:
+                    obj, end_idx = decoder.raw_decode(text, idx)
+                    candidates.append(obj)
+                    idx = end_idx
+                    continue
+                except json.JSONDecodeError:
+                    pass
+            idx += 1
+        return candidates
+
+    @classmethod
+    def _parse_structured_json(
+        cls,
+        raw: str | None,
+        *,
+        expected_key: str | None = None,
+    ) -> tuple[Any | None, str | None]:
+        """Parse structured JSON from raw model output (direct JSON, markdown fence, or unambiguous text)."""
+        if not isinstance(raw, str) or not raw.strip():
+            return None, "empty_response"
+        text = raw.strip()
+
+        # 1. Exact JSON payload
+        try:
+            return json.loads(text), None
+        except json.JSONDecodeError:
+            pass
+
+        # 2. Markdown code fences (```json ... ``` or ``` ... ```)
+        fence_candidates: list[Any] = []
+        for match in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE):
+            block = match.group(1).strip()
+            if not block:
+                continue
+            try:
+                fence_candidates.append(json.loads(block))
+            except json.JSONDecodeError:
+                fence_candidates.extend(cls._scan_json_candidates(block))
+
+        if fence_candidates:
+            if len(fence_candidates) == 1:
+                return fence_candidates[0], None
+            if expected_key:
+                matching = [c for c in fence_candidates if isinstance(c, dict) and expected_key in c]
+                if len(matching) == 1:
+                    return matching[0], None
+                if len(matching) > 1:
+                    return None, f"ambiguous_multiple_json_blocks:{len(matching)}"
+            return None, f"ambiguous_multiple_json_blocks:{len(fence_candidates)}"
+
+        # 3. Non-greedy scan outside fences (ignores unrelated prose like {note})
+        text_candidates = cls._scan_json_candidates(text)
+        if len(text_candidates) == 1:
+            return text_candidates[0], None
+        if len(text_candidates) > 1:
+            if expected_key:
+                matching = [c for c in text_candidates if isinstance(c, dict) and expected_key in c]
+                if len(matching) == 1:
+                    return matching[0], None
+                if len(matching) > 1:
+                    return None, f"ambiguous_multiple_json_blocks:{len(matching)}"
+            return None, f"ambiguous_multiple_json_blocks:{len(text_candidates)}"
+
+        if cls._looks_truncated_json(text):
+            return None, "truncated_json"
+        return None, "malformed_or_missing_json"
+
+    @staticmethod
+    def _validate_assignments_schema(
+        parsed: Any,
+        valid_agent_ids: set[str],
+        valid_subtask_ids: set[str],
+    ) -> tuple[dict[str, list[str]] | None, str | None]:
+        """Strictly validate {'assignments': {<subtask_id>: [<agent_id>, ...]}} schema & IDs."""
+        if not isinstance(parsed, dict):
+            return None, f"root_not_object:{type(parsed).__name__}"
+        if "assignments" not in parsed:
+            return None, f"missing_required_key:assignments(keys={sorted(map(str, parsed.keys()))[:6]})"
+        raw_map = parsed["assignments"]
+        if not isinstance(raw_map, dict):
+            return None, f"invalid_type:assignments:{type(raw_map).__name__}"
+        if valid_subtask_ids and not raw_map:
+            return None, "empty_assignments"
+
+        validated: dict[str, list[str]] = {}
+        unknown_subtasks: list[str] = []
+        unknown_agents: list[str] = []
+        for sid, raw_agents in raw_map.items():
+            if not isinstance(sid, str) or not sid.strip():
+                return None, f"invalid_subtask_key_type:{type(sid).__name__}"
+            sid_clean = sid.strip()
+            if valid_subtask_ids and sid_clean not in valid_subtask_ids:
+                unknown_subtasks.append(sid_clean)
+                continue
+            if not isinstance(raw_agents, list):
+                return None, f"invalid_assignment_value_type:{sid_clean}:{type(raw_agents).__name__}"
+            cleaned: list[str] = []
+            seen: set[str] = set()
+            for aid in raw_agents:
+                if not isinstance(aid, str) or not aid.strip():
+                    return None, f"invalid_agent_id_type:{sid_clean}:{type(aid).__name__}"
+                aid_clean = aid.strip()
+                if valid_agent_ids and aid_clean not in valid_agent_ids:
+                    unknown_agents.append(aid_clean)
+                    continue
+                if aid_clean not in seen:
+                    seen.add(aid_clean)
+                    cleaned.append(aid_clean)
+            validated[sid_clean] = cleaned
+
+        if unknown_subtasks:
+            return None, f"unknown_subtask_ids:{sorted(set(unknown_subtasks))[:8]}"
+        if unknown_agents:
+            return None, f"unknown_agent_ids:{sorted(set(unknown_agents))[:8]}"
+        if valid_subtask_ids and not validated:
+            return None, "empty_validated_assignments"
+        return validated, None
+
+    @staticmethod
+    def _validate_coalitions_schema(
+        parsed: Any,
+        valid_agent_ids: set[str],
+    ) -> tuple[list[dict[str, Any]] | None, str | None]:
+        """Strictly validate {'coalitions': [{'coalition_id': int, 'members': [<agent_id>, ...]}]}."""
+        if not isinstance(parsed, dict):
+            return None, f"root_not_object:{type(parsed).__name__}"
+        if "coalitions" not in parsed:
+            return None, f"missing_required_key:coalitions(keys={sorted(map(str, parsed.keys()))[:6]})"
+        raw_list = parsed["coalitions"]
+        if not isinstance(raw_list, list):
+            return None, f"invalid_type:coalitions:{type(raw_list).__name__}"
+        if valid_agent_ids and not raw_list:
+            return None, "empty_coalitions"
+
+        validated: list[dict[str, Any]] = []
+        unknown_agents: list[str] = []
+        for idx, entry in enumerate(raw_list):
+            if not isinstance(entry, dict):
+                return None, f"coalition_entry_not_object:index={idx}:{type(entry).__name__}"
+            if "coalition_id" not in entry:
+                return None, f"missing_required_key:coalition_id(index={idx})"
+            cid = entry["coalition_id"]
+            if not isinstance(cid, int) or isinstance(cid, bool):
+                return None, f"invalid_type:coalition_id(index={idx}):{type(cid).__name__}"
+            if "members" not in entry:
+                return None, f"missing_required_key:members(coalition_id={cid})"
+            members = entry["members"]
+            if not isinstance(members, list) or not members:
+                return None, f"invalid_or_empty_members:coalition_id={cid}"
+            clean_members: list[str] = []
+            seen_in_coalition: set[str] = set()
+            for mid in members:
+                if not isinstance(mid, str) or not mid.strip():
+                    return None, f"invalid_member_type:coalition_id={cid}:{type(mid).__name__}"
+                mid_clean = mid.strip()
+                if valid_agent_ids and mid_clean not in valid_agent_ids:
+                    unknown_agents.append(mid_clean)
+                    continue
+                if mid_clean in seen_in_coalition:
+                    return None, f"duplicate_member_in_coalition:{cid}:{mid_clean}"
+                seen_in_coalition.add(mid_clean)
+                clean_members.append(mid_clean)
+            validated.append({"coalition_id": cid, "members": clean_members})
+
+        if unknown_agents:
+            return None, f"unknown_agent_ids:{sorted(set(unknown_agents))[:8]}"
+        if valid_agent_ids and not validated:
+            return None, "empty_validated_coalitions"
+        return validated, None
+
+    def _record_structured_event(
+        self,
+        *,
+        operation: str,
+        api_attempts: int,
+        retry_count: int,
+        parse_ok: bool,
+        validation_ok: bool,
+        fallback_count: int,
+        failure_reason: str | None,
+        finish_reason: str | None,
+        response_preview: str,
+    ) -> dict[str, Any]:
+        device_cfg = self.config.get("device", {})
+        event = {
+            "domain": self.node_id,
+            "operation": operation,
+            "simulation_step": int(getattr(self, "current_step", 0)),
+            "provider": str(device_cfg.get("provider", "vllm")),
+            "model": str(device_cfg.get("model", "unknown")),
+            "api_attempts": int(api_attempts),
+            "retry_count": int(retry_count),
+            "parse_ok": bool(parse_ok),
+            "validation_ok": bool(validation_ok),
+            "fallback_count": int(fallback_count),
+            "failure_reason": failure_reason,
+            "finish_reason": finish_reason,
+            "response_preview": response_preview,
+        }
+        self.usage.structured_events.append(event)
+        if os.environ.get("DACA_DEVICE_LLM_DEBUG") == "1" or fallback_count > 0 or retry_count > 0:
+            try:
+                debug_path = Path(os.environ.get("DACA_DEVICE_LLM_DEBUG_LOG", str(project_root() / "logs" / "device_llm_structured_debug.log")))
+                debug_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(debug_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(event) + "\n")
+            except Exception:
+                pass
+        return event
+
+    def _execute_structured_request(
+        self,
+        *,
+        operation: str,
+        caller: str,
+        prompt: str,
+        expected_key: str,
+        schema_hint: str,
+        validator: Any,
+        fallback_fn: Any,
+    ) -> Any:
+        """Execute structured device LLM call with schema validation, bounded real retries, and strict enforcement."""
+        use_mock = bool(self.config.get("use_mock", True))
+        if use_mock:
+            raw = self.complete(prompt, caller=caller)
+            parsed, parse_err = self._parse_structured_json(raw, expected_key=expected_key)
+            if parse_err is None:
+                validated, val_err = validator(parsed)
+                if val_err is None:
+                    self.usage.structured_provider_successes += 1
+                    self._record_structured_event(
+                        operation=operation,
+                        api_attempts=1,
+                        retry_count=0,
+                        parse_ok=True,
+                        validation_ok=True,
+                        fallback_count=0,
+                        failure_reason=None,
+                        finish_reason=None,
+                        response_preview=self._sanitize_preview(raw),
+                    )
+                    return validated
+                last_err = f"schema_error:{val_err}"
+            else:
+                last_err = f"parse_error:{parse_err}"
+            self._record_structured_event(
+                operation=operation,
+                api_attempts=1,
+                retry_count=0,
+                parse_ok=(parse_err is None),
+                validation_ok=False,
+                fallback_count=0,
+                failure_reason=last_err,
+                finish_reason=None,
+                response_preview=self._sanitize_preview(raw),
+            )
+            return fallback_fn()
+
+        device_cfg = self.config.get("device", {})
+        max_retries = max(0, int(device_cfg.get("structured_max_retries", self.max_structured_retries)))
+        max_attempts = 1 + max_retries
+        configured_tokens = int(device_cfg.get("structured_max_tokens", device_cfg.get("max_tokens", 512)))
+        structured_max_tokens = max(512, configured_tokens)
+        allow_fallback = float(self.config.get("max_fallback_rate", 0.0)) > 0.0
+
+        cur_prompt = prompt
+        last_raw = ""
+        last_err = "unknown_error"
+        last_finish_reason: str | None = None
+        last_parse_ok = False
+
+        for attempt in range(max_attempts):
+            tokens_before = int(self.usage.total_tokens)
+            raw = self.complete(
+                cur_prompt,
+                caller=caller,
+                json_mode=True,
+                system_prompt="You are a strict JSON planner. Output only a single valid JSON object matching the schema.",
+                max_tokens_override=structured_max_tokens,
+            )
+            if attempt > 0:
+                self.usage.retried_calls += 1
+                self.usage.structured_retries += 1
+                self.usage.retry_tokens += max(0, int(self.usage.total_tokens) - tokens_before)
+
+            last_raw = raw
+            last_finish_reason = getattr(self, "_last_vllm_finish_reason", None)
+            parsed, parse_err = self._parse_structured_json(raw, expected_key=expected_key)
+            if parse_err is not None:
+                last_parse_ok = False
+                last_err = f"parse_error:{parse_err}"
+                if last_finish_reason == "length":
+                    last_err = f"{last_err}(finish_reason=length)"
+            else:
+                last_parse_ok = True
+                validated, val_err = validator(parsed)
+                if val_err is None:
+                    self._record_structured_event(
+                        operation=operation,
+                        api_attempts=attempt + 1,
+                        retry_count=attempt,
+                        parse_ok=True,
+                        validation_ok=True,
+                        fallback_count=0,
+                        failure_reason=None,
+                        finish_reason=last_finish_reason,
+                        response_preview=self._sanitize_preview(raw),
+                    )
+                    self.usage.structured_provider_successes += 1
+                    return validated
+                last_err = f"schema_error:{val_err}"
+
+            if attempt + 1 < max_attempts:
+                preview = self._sanitize_preview(raw)
+                print(
+                    f"[DEVICE-STRUCTURED-RETRY] domain={self.node_id} op={operation} "
+                    f"attempt={attempt + 1}/{max_attempts} reason={last_err} preview={preview!r}"
+                )
+                cur_prompt = (
+                    f"{prompt}\n\n"
+                    "[CORRECTION REQUIRED - PREVIOUS RESPONSE FAILED VALIDATION]\n"
+                    f"Validation error: {last_err}\n"
+                    f"Previous invalid output preview: {preview}\n"
+                    f"{schema_hint}\n"
+                    "Return ONLY a single raw JSON object with no markdown fences and no extra text."
+                )
+
+        # Retries exhausted
+        preview = self._sanitize_preview(last_raw)
+        retries_used = max_attempts - 1
+        self.usage.fallback_responses += 1
+        self.usage.structured_failures += 1
+        if operation == "decompose":
+            self.usage.decompose_fallbacks += 1
+        elif operation == "form_coalitions":
+            self.usage.form_coalitions_fallbacks += 1
+        self.usage.operation_fallbacks[operation] = self.usage.operation_fallbacks.get(operation, 0) + 1
+
+        self._record_structured_event(
+            operation=operation,
+            api_attempts=max_attempts,
+            retry_count=retries_used,
+            parse_ok=last_parse_ok,
+            validation_ok=False,
+            fallback_count=1,
+            failure_reason=last_err,
+            finish_reason=last_finish_reason,
+            response_preview=preview,
+        )
+        print(
+            f"[DEVICE-STRUCTURED-FAIL] domain={self.node_id} op={operation} "
+            f"step={getattr(self, 'current_step', 0)} retries={retries_used} "
+            f"reason={last_err} preview={preview!r}"
+        )
+
+        if not allow_fallback:
+            report = FailureReport(
+                experiment_status="FAILED",
+                failure_reason=f"DeviceStructuredOutputInvalid:{operation}:{last_err}",
+                provider=str(device_cfg.get("provider", "vllm")),
+                model=str(device_cfg.get("model", "unknown")),
+                simulation_step=int(getattr(self, "current_step", 0)),
+                retry_count=retries_used,
+                exception_type="StructuredOutputValidationError",
+                domain=self.node_id,
+                operation=operation,
+                response_preview=preview,
+            )
+            report.log()
+            report.persist()
+            raise ExperimentFailed(report)
+
+        return fallback_fn()
+
     def decompose(
         self,
         instruction: str,
@@ -540,38 +1022,83 @@ class DeviceLLMClient:
         distance_matrix: list[list[float]] | None = None,
     ) -> dict[str, list[str]]:
         """Device-level task decomposition for decentralized mode."""
-        first_id = self._agent_id(agents[0]) if agents else "uav_0"
+        agent_ids = [self._agent_id(a) for a in agents if self._agent_id(a)]
+        subtask_ids = [
+            str(s.get("id", s.get("subtask_id", "")))
+            for s in subtasks
+            if s.get("id") or s.get("subtask_id")
+        ]
+        first_agent = agent_ids[0] if agent_ids else "uav_0"
+        first_subtask = subtask_ids[0] if subtask_ids else "T_0"
+
+        if self.config.get("use_mock", True):
+            # Preserve exact prompt token accounting for deterministic mock golden baseline.
+            mock_prompt = (
+                f"Decompose subtask assignments locally for domain {self.node_id}.\n"
+                f"Instruction: {instruction}\n"
+                f"Agents: {json.dumps(agents)}\n"
+                f"Subtasks: {json.dumps(subtasks)}\n"
+                f"Distance matrix: {json.dumps(distance_matrix or [])}\n"
+                f'Return JSON ONLY: {{"assignments": {{"T_0": ["{first_agent}"], ...}}}}. '
+                'Use only exact "id" strings listed.'
+            )
+            self.usage.structured_requests += 1
+            self.usage.decompose_requests += 1
+            return self._execute_structured_request(
+                operation="decompose",
+                caller="device_decompose",
+                prompt=mock_prompt,
+                expected_key="assignments",
+                schema_hint="",
+                validator=lambda p: self._validate_assignments_schema(p, set(agent_ids), set(subtask_ids)),
+                fallback_fn=lambda: self._mock_assignments_from_inputs(agents, subtasks),
+            )
+
+        compact_agents = [
+            {
+                "id": self._agent_id(a),
+                "type": a.get("type", a.get("agent_type")),
+                "skills": a.get("skills", []),
+                "pos": a.get("pos", a.get("position")),
+            }
+            for a in agents
+        ]
+        compact_subtasks = [
+            {
+                "id": str(s.get("id", s.get("subtask_id", ""))),
+                "skills": s.get("skills", s.get("required_skills", [])),
+                "target": s.get("target"),
+            }
+            for s in subtasks
+        ]
+        dist_line = f"Distance matrix: {json.dumps(distance_matrix)}\n" if distance_matrix else ""
+        schema_hint = (
+            f"Valid Subtask IDs: {json.dumps(subtask_ids)}\n"
+            f"Valid Agent IDs: {json.dumps(agent_ids)}\n"
+            f'Expected exact JSON schema: {{"assignments": {{"{first_subtask}": ["{first_agent}"]}}}}\n'
+            "- Top-level key MUST be \"assignments\" (object mapping subtask ID -> list of agent IDs).\n"
+            "- Use ONLY exact subtask IDs from Valid Subtask IDs and exact agent IDs from Valid Agent IDs."
+        )
         prompt = (
             f"Decompose subtask assignments locally for domain {self.node_id}.\n"
             f"Instruction: {instruction}\n"
-            f"Agents: {json.dumps(agents)}\n"
-            f"Subtasks: {json.dumps(subtasks)}\n"
-            f"Distance matrix: {json.dumps(distance_matrix or [])}\n"
-            f'Return JSON ONLY: {{"assignments": {{"T_0": ["{first_id}"], ...}}}}. '
-            'Use only exact "id" strings listed.'
+            f"Agents: {json.dumps(compact_agents)}\n"
+            f"Subtasks: {json.dumps(compact_subtasks)}\n"
+            f"{dist_line}"
+            f"{schema_hint}\n"
+            "Return ONLY valid JSON with no markdown and no explanation."
         )
         self.usage.structured_requests += 1
         self.usage.decompose_requests += 1
-        raw = self.complete(prompt, caller="device_decompose")
-        parsed = self._parse_json_response(raw)
-        if isinstance(parsed, dict) and "assignments" in parsed and isinstance(parsed["assignments"], dict):
-            self.usage.structured_provider_successes += 1
-            return parsed["assignments"]
-        if isinstance(parsed, dict) and parsed:
-            result = {}
-            for k, v in parsed.items():
-                if isinstance(k, str):
-                    result[k] = v if isinstance(v, list) else [str(v)]
-            if result:
-                self.usage.structured_provider_successes += 1
-                return result
-        if not self.config.get("use_mock", True):
-            self.usage.fallback_responses += 1
-            self.usage.decompose_fallbacks += 1
-            self.usage.operation_fallbacks["decompose"] = (
-                self.usage.operation_fallbacks.get("decompose", 0) + 1
-            )
-        return self._mock_assignments_from_inputs(agents, subtasks)
+        return self._execute_structured_request(
+            operation="decompose",
+            caller="device_decompose",
+            prompt=prompt,
+            expected_key="assignments",
+            schema_hint=schema_hint,
+            validator=lambda p: self._validate_assignments_schema(p, set(agent_ids), set(subtask_ids)),
+            fallback_fn=lambda: self._mock_assignments_from_inputs(agents, subtasks),
+        )
 
     def form_coalitions(
         self,
@@ -581,39 +1108,80 @@ class DeviceLLMClient:
         cqi_matrix: list[list[float]] | None = None,
     ) -> list[dict]:
         """Device-level coalition formation for decentralized mode."""
+        agent_ids = [self._agent_id(a) for a in agents if self._agent_id(a)]
+
+        if self.config.get("use_mock", True):
+            # Preserve exact prompt token accounting for deterministic mock golden baseline.
+            mock_prompt = (
+                f"Form agent coalitions locally for domain {self.node_id}.\n"
+                f"Subtasks: {json.dumps(subtasks)}\n"
+                f"Agents: {json.dumps(agents)}\n"
+                f"Distance matrix: {json.dumps(distance_matrix or [])}\n"
+                f"CQI matrix: {json.dumps(cqi_matrix or [])}\n"
+                'Return JSON ONLY: {"coalitions": [{"coalition_id": 0, "members": ["uav_1"]}, ...]}'
+            )
+            self.usage.structured_requests += 1
+            self.usage.form_coalitions_requests += 1
+            return self._execute_structured_request(
+                operation="form_coalitions",
+                caller="device_form_coalitions",
+                prompt=mock_prompt,
+                expected_key="coalitions",
+                schema_hint="",
+                validator=lambda p: self._validate_coalitions_schema(p, set(agent_ids)),
+                fallback_fn=lambda: self._mock_coalitions_from_inputs(agents),
+            )
+
+        ex_members = agent_ids[:2] if len(agent_ids) >= 2 else (agent_ids or ["uav_0"])
+        compact_agents = [
+            {
+                "id": self._agent_id(a),
+                "type": a.get("type", a.get("agent_type")),
+                "skills": a.get("skills", []),
+            }
+            for a in agents
+        ]
+        compact_subtasks = [
+            {
+                "id": str(s.get("id", s.get("subtask_id", ""))),
+                "skills": s.get("skills", s.get("required_skills", [])),
+            }
+            for s in subtasks
+        ]
+        dist_line = f"Distance matrix: {json.dumps(distance_matrix)}\n" if distance_matrix else ""
+        cqi_line = f"CQI matrix: {json.dumps(cqi_matrix)}\n" if cqi_matrix else ""
+        schema_hint = (
+            f"Valid Agent IDs: {json.dumps(agent_ids)}\n"
+            f'Expected exact JSON schema: {{"coalitions": [{{"coalition_id": 0, "members": {json.dumps(ex_members)}}}]}}\n'
+            "- Top-level key MUST be \"coalitions\" (non-empty list of objects).\n"
+            "- Each object MUST have integer \"coalition_id\" and non-empty list \"members\" from Valid Agent IDs."
+        )
         prompt = (
             f"Form agent coalitions locally for domain {self.node_id}.\n"
-            f"Subtasks: {json.dumps(subtasks)}\n"
-            f"Agents: {json.dumps(agents)}\n"
-            f"Distance matrix: {json.dumps(distance_matrix or [])}\n"
-            f"CQI matrix: {json.dumps(cqi_matrix or [])}\n"
-            'Return JSON ONLY: {"coalitions": [{"coalition_id": 0, "members": ["uav_1"]}, ...]}'
+            f"Subtasks: {json.dumps(compact_subtasks)}\n"
+            f"Agents: {json.dumps(compact_agents)}\n"
+            f"{dist_line}"
+            f"{cqi_line}"
+            f"{schema_hint}\n"
+            "Return ONLY valid JSON with no markdown and no explanation."
         )
         self.usage.structured_requests += 1
         self.usage.form_coalitions_requests += 1
-        raw = self.complete(prompt, caller="device_form_coalitions")
-        parsed = self._parse_json_response(raw)
-        if isinstance(parsed, dict) and "coalitions" in parsed and isinstance(parsed["coalitions"], list):
-            self.usage.structured_provider_successes += 1
-            return parsed["coalitions"]
-        if isinstance(parsed, list):
-            self.usage.structured_provider_successes += 1
-            return parsed
-        if not self.config.get("use_mock", True):
-            self.usage.fallback_responses += 1
-            self.usage.form_coalitions_fallbacks += 1
-            self.usage.operation_fallbacks["form_coalitions"] = (
-                self.usage.operation_fallbacks.get("form_coalitions", 0) + 1
-            )
-        return self._mock_coalitions_from_inputs(agents)
+        return self._execute_structured_request(
+            operation="form_coalitions",
+            caller="device_form_coalitions",
+            prompt=prompt,
+            expected_key="coalitions",
+            schema_hint=schema_hint,
+            validator=lambda p: self._validate_coalitions_schema(p, set(agent_ids)),
+            fallback_fn=lambda: self._mock_coalitions_from_inputs(agents),
+        )
 
     def _parse_json_response(self, raw: str) -> dict[str, Any]:
-        try:
-            start = raw.index("{")
-            end = raw.rindex("}") + 1
-            return json.loads(raw[start:end])
-        except (ValueError, json.JSONDecodeError):
-            return {}
+        parsed, err = self._parse_structured_json(raw)
+        if err is None and isinstance(parsed, dict):
+            return parsed
+        return {}
 
     def _observations_payload(
         self, scope: list[str] | None = None
@@ -954,6 +1522,8 @@ def aggregate_device_usage(device_llms: dict[str, DeviceLLMClient]) -> DeviceLLM
         total.provider_failures += client.usage.provider_failures
         total.structured_requests += client.usage.structured_requests
         total.structured_provider_successes += client.usage.structured_provider_successes
+        total.structured_retries += client.usage.structured_retries
+        total.structured_failures += client.usage.structured_failures
         total.decompose_requests += client.usage.decompose_requests
         total.decompose_fallbacks += client.usage.decompose_fallbacks
         total.form_coalitions_requests += client.usage.form_coalitions_requests
@@ -962,6 +1532,8 @@ def aggregate_device_usage(device_llms: dict[str, DeviceLLMClient]) -> DeviceLLM
             total.operation_counts[op] = total.operation_counts.get(op, 0) + int(cnt)
         for op, cnt in client.usage.operation_fallbacks.items():
             total.operation_fallbacks[op] = total.operation_fallbacks.get(op, 0) + int(cnt)
+        if client.usage.structured_events:
+            total.structured_events.extend(client.usage.structured_events)
     non_zero_readings = [c.usage.memory_mb for c in device_llms.values() if c.usage.memory_mb > 0]
     total.memory_mb = max(non_zero_readings) if non_zero_readings else 0.0
 

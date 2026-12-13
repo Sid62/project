@@ -33,6 +33,8 @@ def aggregate_llm_verifications(results: list[dict[str, Any]]) -> dict[str, Any]
         "experience_reuse_hits": 0,
         "structured_requests": 0,
         "structured_provider_successes": 0,
+        "structured_retries": 0,
+        "structured_failures": 0,
         "decompose_requests": 0,
         "decompose_fallbacks": 0,
         "form_coalitions_requests": 0,
@@ -41,6 +43,7 @@ def aggregate_llm_verifications(results: list[dict[str, Any]]) -> dict[str, Any]
         "clean_episodes": 0,
         "operation_counts": {},
         "operation_fallbacks": {},
+        "structured_failure_events": [],
         "domain_breakdown": {},
     }
     for r in results:
@@ -64,6 +67,8 @@ def aggregate_llm_verifications(results: list[dict[str, Any]]) -> dict[str, Any]
             "experience_reuse_hits",
             "structured_requests",
             "structured_provider_successes",
+            "structured_retries",
+            "structured_failures",
             "decompose_requests",
             "decompose_fallbacks",
             "form_coalitions_requests",
@@ -74,6 +79,10 @@ def aggregate_llm_verifications(results: list[dict[str, Any]]) -> dict[str, Any]
             agg["contaminated_episodes"] += 1
         elif v.get("status") == "VALID":
             agg["clean_episodes"] += 1
+        for ev in (v.get("structured_events") or []):
+            if ev.get("fallback_count", 0) > 0 or ev.get("retry_count", 0) > 0:
+                if len(agg["structured_failure_events"]) < 50:
+                    agg["structured_failure_events"].append(dict(ev))
 
         for op, cnt in (v.get("operation_counts") or {}).items():
             agg["operation_counts"][op] = agg["operation_counts"].get(op, 0) + int(cnt)
@@ -86,6 +95,8 @@ def aggregate_llm_verifications(results: list[dict[str, Any]]) -> dict[str, Any]
                     "device_api_calls": 0,
                     "structured_requests": 0,
                     "structured_provider_successes": 0,
+                    "structured_retries": 0,
+                    "structured_failures": 0,
                     "decompose_requests": 0,
                     "decompose_fallbacks": 0,
                     "form_coalitions_requests": 0,
@@ -104,6 +115,8 @@ def aggregate_llm_verifications(results: list[dict[str, Any]]) -> dict[str, Any]
                 "device_api_calls",
                 "structured_requests",
                 "structured_provider_successes",
+                "structured_retries",
+                "structured_failures",
                 "decompose_requests",
                 "decompose_fallbacks",
                 "form_coalitions_requests",
@@ -165,6 +178,32 @@ def collect_bc_dataset(
             idx += 1
 
     results = run_tasks(tasks, workers=workers)
+    llm_summary = aggregate_llm_verifications(results)
+
+    if real_llm:
+        from src.rl.real_runner import compute_real_run_status
+
+        max_fb = float((real_llm_config or {}).get("max_fallback_rate", 0.0))
+        if len(results) != len(tasks):
+            raise RuntimeError(
+                f"BC collection incomplete: expected {len(tasks)} episodes, got {len(results)}"
+            )
+        for res in results:
+            v = res.get("llm_verification") or {}
+            status = v.get("status", "INVALID")
+            if not res.get("trajectory") or status == "INVALID":
+                raise RuntimeError(
+                    f"Failed or INVALID real-LLM episode cannot enter BC dataset (status={status})"
+                )
+            if max_fb <= 0.0 and (
+                v.get("contaminated_by_fallbacks") or int(v.get("fallback_responses", 0)) > 0 or status != "VALID"
+            ):
+                raise RuntimeError(
+                    f"Contaminated real-LLM episode (status={status}) rejected from clean BC dataset"
+                )
+        agg_status = compute_real_run_status(llm_summary, real_llm=True, max_fallback_rate=max_fb)
+        if agg_status == "INVALID":
+            raise RuntimeError(f"Aggregate BC collection marked INVALID: {llm_summary}")
 
     all_obs, all_rule_act, all_mask, all_mc_ret = [], [], [], []
     ep_summaries = []
@@ -190,7 +229,7 @@ def collect_bc_dataset(
         "mc_returns": np.concatenate(all_mc_ret, axis=0).astype(np.float32),
         "episodes": ep_summaries,
         "llm_verifications": ep_verifications,
-        "llm_summary": aggregate_llm_verifications(results),
+        "llm_summary": llm_summary,
     }
 
 

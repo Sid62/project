@@ -39,7 +39,9 @@ device:
   provider: vllm
   model: Qwen/Qwen2.5-3B-Instruct
   base_url: http://localhost:8000/v1
-  max_tokens: 200
+  max_tokens: 512
+  structured_max_tokens: 512
+  structured_max_retries: 2
   temperature: 0.0
 
 

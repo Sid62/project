@@ -30,6 +30,9 @@ class FailureReport:
     simulation_step: int | None = None
     retry_count: int = 0
     exception_type: str = ""
+    domain: str | None = None
+    operation: str | None = None
+    response_preview: str | None = None
     timestamp: str = field(
         default_factory=lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     )
@@ -39,6 +42,11 @@ class FailureReport:
 
     def log(self) -> None:
         """Concise research-log block — deliberately not a stack trace."""
+        extra = ""
+        if self.domain or self.operation:
+            extra += f"\nDomain: {self.domain}\nOperation: {self.operation}"
+        if self.response_preview:
+            extra += f"\nResponsePreview: {self.response_preview}"
         print(
             "[Experiment]\n"
             f"Status: {self.experiment_status}\n"
@@ -47,7 +55,8 @@ class FailureReport:
             f"Step: {self.simulation_step}\n"
             f"Seed: {self.seed}\n"
             f"Architecture: {self.architecture}\n"
-            f"Scenario: {self.scenario}\n"
+            f"Scenario: {self.scenario}"
+            f"{extra}\n"
             "This run is SCIENTIFICALLY INVALID and must be excluded from analysis."
         )
 
@@ -79,8 +88,18 @@ class ExperimentFailed(Exception):
 
     def __init__(self, report: FailureReport):
         self.report = report
+        details = [
+            f"provider={report.provider}",
+            f"retries={report.retry_count}",
+            f"step={report.simulation_step}",
+            f"seed={report.seed}",
+        ]
+        if report.domain:
+            details.append(f"domain={report.domain}")
+        if report.operation:
+            details.append(f"operation={report.operation}")
+        if report.response_preview:
+            details.append(f"preview={report.response_preview!r}")
         super().__init__(
-            f"Experiment terminated: {report.failure_reason} "
-            f"(provider={report.provider}, retries={report.retry_count}, "
-            f"step={report.simulation_step}, seed={report.seed})"
+            f"Experiment terminated: {report.failure_reason} ({', '.join(details)})"
         )

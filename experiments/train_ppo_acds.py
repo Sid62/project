@@ -100,6 +100,8 @@ def _empty_llm_counters() -> dict[str, Any]:
         "experience_reuse_hits": 0,
         "structured_requests": 0,
         "structured_provider_successes": 0,
+        "structured_retries": 0,
+        "structured_failures": 0,
         "decompose_requests": 0,
         "decompose_fallbacks": 0,
         "form_coalitions_requests": 0,
@@ -110,6 +112,7 @@ def _empty_llm_counters() -> dict[str, Any]:
         "fallback_rate_vs_device_calls": 0.0,
         "operation_counts": {},
         "operation_fallbacks": {},
+        "structured_failure_events": [],
         "domain_breakdown": {},
         "failed_episodes": 0,
     }
@@ -134,6 +137,8 @@ def _merge_llm_counters(dst: dict[str, Any], src: dict[str, Any]) -> None:
         "experience_reuse_hits",
         "structured_requests",
         "structured_provider_successes",
+        "structured_retries",
+        "structured_failures",
         "decompose_requests",
         "decompose_fallbacks",
         "form_coalitions_requests",
@@ -142,6 +147,11 @@ def _merge_llm_counters(dst: dict[str, Any], src: dict[str, Any]) -> None:
         "clean_episodes",
     ):
         dst[k] = dst.get(k, 0) + int(src.get(k, 0))
+
+    ev_list = dst.setdefault("structured_failure_events", [])
+    for ev in (src.get("structured_failure_events") or []):
+        if len(ev_list) < 100:
+            ev_list.append(dict(ev))
 
     op_counts = dst.setdefault("operation_counts", {})
     for op, cnt in (src.get("operation_counts") or {}).items():
@@ -159,6 +169,8 @@ def _merge_llm_counters(dst: dict[str, Any], src: dict[str, Any]) -> None:
                 "device_api_calls": 0,
                 "structured_requests": 0,
                 "structured_provider_successes": 0,
+                "structured_retries": 0,
+                "structured_failures": 0,
                 "decompose_requests": 0,
                 "decompose_fallbacks": 0,
                 "form_coalitions_requests": 0,
@@ -177,6 +189,8 @@ def _merge_llm_counters(dst: dict[str, Any], src: dict[str, Any]) -> None:
             "device_api_calls",
             "structured_requests",
             "structured_provider_successes",
+            "structured_retries",
+            "structured_failures",
             "decompose_requests",
             "decompose_fallbacks",
             "form_coalitions_requests",
@@ -335,6 +349,8 @@ def _write_manifest(
         "device_provider_calls": int(llm_counters.get("device_real_calls", 0)),
         "structured_requests": int(llm_counters.get("structured_requests", 0)),
         "structured_provider_successes": int(llm_counters.get("structured_provider_successes", 0)),
+        "structured_retries": int(llm_counters.get("structured_retries", 0)),
+        "structured_failures": int(llm_counters.get("structured_failures", 0)),
         "heuristic_fallback_outputs": int(llm_counters.get("fallback_responses", 0)),
         "fallback_rate_vs_structured": p_rate,
         "fallback_rate_vs_device_calls": d_rate,
@@ -433,6 +449,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=len(VAL_SEEDS),
         help="Use first N seeds from VAL_SEEDS (5001-5030).",
     )
+    parser.add_argument(
+        "--scenarios",
+        nargs="+",
+        default=list(SCENARIOS),
+        choices=list(SCENARIOS),
+        help="Scenarios to include (defaults to all 3: logistics, inspection, search_rescue).",
+    )
     parser.add_argument("--max-steps", type=int, default=200)
     parser.add_argument("--kl-ref-coef", type=float, default=None, help="Override ppo.algo.kl_ref_coef.")
     parser.add_argument("--lr", type=float, default=None, help="Override ppo.algo.lr.")
@@ -529,15 +552,17 @@ def main() -> int:
     if resuming and not args.resume_from.exists():
         raise FileNotFoundError(f"Resume checkpoint not found: {args.resume_from}")
 
+    active_scenarios = tuple(dict.fromkeys(getattr(args, "scenarios", list(SCENARIOS))))
+
     try:
         if not resuming and args.stage in ("collect_bc", "all"):
             print(
-                f"[BC-COLLECT] Collecting rule rollouts ({len(train_bc_seeds)} seeds x 3 scenarios, "
+                f"[BC-COLLECT] Collecting rule rollouts ({len(train_bc_seeds)} seeds x {len(active_scenarios)} scenarios, "
                 f"workers={args.workers}, real_llm={args.real_llm})..."
             )
             dataset = collect_bc_dataset(
                 seeds=train_bc_seeds,
-                scenarios=SCENARIOS,
+                scenarios=active_scenarios,
                 thresholds=th,
                 workers=args.workers,
                 gamma=hp.gamma,
@@ -602,7 +627,7 @@ def main() -> int:
                 model=model,
                 norm=norm,
                 seeds=val_seeds,
-                scenarios=SCENARIOS,
+                scenarios=active_scenarios,
                 thresholds=th,
                 workers=args.workers,
                 hidden_dim=hp.hidden_dim,
@@ -615,7 +640,7 @@ def main() -> int:
             if args.real_llm:
                 _record_episode_logs(episode_logs, val_res["ppo_records"], stage="bc_val_a6", iteration=0)
                 _record_episode_logs(episode_logs, val_res["rule_records"], stage="bc_val_a5", iteration=0)
-            for sc in SCENARIOS:
+            for sc in active_scenarios:
                 r = val_res["by_scenario"][sc]
                 print(
                     f"  {sc:14s}: BC={r['ppo_success']:6.2f}% vs Rule={r['rule_success']:6.2f}% "
@@ -714,7 +739,7 @@ def main() -> int:
                         model=model,
                         norm=norm,
                         seeds=val_seeds,
-                        scenarios=SCENARIOS,
+                        scenarios=active_scenarios,
                         thresholds=th,
                         workers=args.workers,
                         pool=pool,
@@ -766,7 +791,7 @@ def main() -> int:
 
                     tasks = []
                     for k in range(args.episodes_per_iter):
-                        sc = SCENARIOS[k % len(SCENARIOS)]
+                        sc = active_scenarios[k % len(active_scenarios)]
                         tasks.append(
                             {
                                 "task_index": k,
@@ -828,7 +853,7 @@ def main() -> int:
                             model=model,
                             norm=norm,
                             seeds=val_seeds,
-                            scenarios=SCENARIOS,
+                            scenarios=active_scenarios,
                             thresholds=th,
                             workers=args.workers,
                             pool=pool,
