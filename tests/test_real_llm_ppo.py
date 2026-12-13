@@ -396,3 +396,140 @@ def test_real_eval_and_verify_scripts(monkeypatch, tmp_path):
     assert saved["llm_verification_totals"]["cache_hits"] == 0
     assert saved["llm_verification_totals"]["cloud_real_calls"] > 0
     assert saved["llm_verification_totals"]["device_real_calls"] > 0
+    assert saved["status"] == "VALID"
+    assert saved["accepted_real_eval"] is True
+
+
+def test_parse_fallback_policy_and_attribution(monkeypatch, tmp_path):
+    """Verify strict 0.0 default, REAL_WITH_PARSE_FALLBACKS status, structured denominator, and UAV attribution."""
+    pytest.importorskip("torch")
+    from experiments import run_ppo_eval, train_ppo_acds
+    from src.rl.real_runner import compute_fallback_rates, compute_real_run_status
+
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-fallback-test")
+
+    # Verify CLI parser defaults cleanly without launching training
+    train_parser = train_ppo_acds.build_arg_parser()
+    train_defaults = train_parser.parse_args([])
+    assert train_defaults.real_llm is False
+    assert train_defaults.max_fallback_rate == 0.0
+
+    eval_parser = run_ppo_eval.build_arg_parser()
+    eval_defaults = eval_parser.parse_args([])
+    assert eval_defaults.real is False
+    assert eval_defaults.max_fallback_rate == 0.0
+
+    # Unit check on compute_fallback_rates & compute_real_run_status
+    counters = {
+        "mock_responses": 0,
+        "fallback_responses": 1,
+        "structured_requests": 2,
+        "cloud_real_calls": 2,
+        "device_real_calls": 10,
+        "cache_hits": 0,
+        "failed_episodes": 0,
+    }
+    struct_rate, dev_rate = compute_fallback_rates(counters)
+    assert struct_rate == pytest.approx(0.5)
+    assert dev_rate == pytest.approx(0.1)
+    assert struct_rate != dev_rate
+    assert compute_real_run_status(counters, real_llm=True, max_fallback_rate=0.0) == "INVALID"
+    assert compute_real_run_status(counters, real_llm=True, max_fallback_rate=0.50) == "REAL_WITH_PARSE_FALLBACKS"
+    assert compute_real_run_status(counters, real_llm=True, max_fallback_rate=0.49) == "INVALID"
+
+    clean_counters = dict(counters, fallback_responses=0)
+    assert compute_real_run_status(clean_counters, real_llm=True, max_fallback_rate=0.10) == "VALID"
+
+    # Simulate live provider returning unparseable text ONLY on decompose (triggers parse fallback),
+    # while coalition/local planning calls return valid JSON -> fallback_rate > 0, < device_real_calls.
+    def _vllm_with_one_decompose_fallback(self, prompt: str) -> tuple[str, int, int, int, bool]:
+        pl = prompt.lower()
+        if "decompose" in pl or "task decomposer" in pl:
+            return ("NOT VALID JSON AT ALL", 25, 12, 37, True)
+        return _fake_vllm_call(self, prompt)
+
+    # Strict default (max_fallback_rate=0.0) must reject parse-fallback episode
+    with patch.object(CloudLLMClient, "_api_call", side_effect=_fake_cloud_api), \
+         patch.object(DeviceLLMClient, "_vllm_call", side_effect=_vllm_with_one_decompose_fallback, autospec=True):
+        with pytest.raises(RuntimeError, match="Strict real-LLM invariant violated"):
+            run_real_episode(
+                config_name="A5",
+                scenario="logistics",
+                seed=5001,
+                max_steps=20,
+                max_fallback_rate=0.0,
+            )
+
+    # Bounded opt-in threshold accepts the run as REAL_WITH_PARSE_FALLBACKS (never VALID)
+    with patch.object(CloudLLMClient, "_api_call", side_effect=_fake_cloud_api), \
+         patch.object(DeviceLLMClient, "_vllm_call", side_effect=_vllm_with_one_decompose_fallback, autospec=True):
+        ep = run_real_episode(
+            config_name="A5",
+            scenario="logistics",
+            seed=5001,
+            max_steps=20,
+            max_fallback_rate=0.60,
+        )
+
+    v = ep["llm_verification"]
+    assert v["status"] == "REAL_WITH_PARSE_FALLBACKS"
+    assert v["is_valid"] is False
+    assert v["is_accepted"] is True
+    assert v["contaminated_by_fallbacks"] is True
+    assert v["fallback_responses"] > 0
+    assert v["structured_requests"] >= v["fallback_responses"]
+    assert v["device_real_calls"] > v["structured_requests"]
+    assert v["fallback_rate"] == pytest.approx(v["fallback_responses"] / v["structured_requests"])
+    assert v["fallback_rate_vs_device_calls"] == pytest.approx(v["fallback_responses"] / v["device_real_calls"])
+    assert v["fallback_rate"] > v["fallback_rate_vs_device_calls"]
+    assert v["operation_fallbacks"].get("decompose", 0) == v["decompose_fallbacks"]
+    # Decentralized global decompose & form_coalitions route through first registered domain ("uav")
+    assert "uav" in v["domain_breakdown"]
+    assert v["domain_breakdown"]["uav"]["decompose_fallbacks"] == v["decompose_fallbacks"]
+    assert v["domain_breakdown"]["uav"]["structured_requests"] >= v["structured_requests"]
+
+    # End-to-end bounded train_ppo_acds run produces manifest with REAL_WITH_PARSE_FALLBACKS
+    argv = [
+        "train_ppo_acds.py",
+        "--real-llm",
+        "--max-fallback-rate", "0.60",
+        "--seed", "42",
+        "--workers", "1",
+        "--bc-seeds", "1",
+        "--val-seeds-count", "1",
+        "--iterations", "1",
+        "--episodes-per-iter", "3",
+        "--eval-interval", "1",
+        "--max-steps", "20",
+    ]
+    with patch.object(CloudLLMClient, "_api_call", side_effect=_fake_cloud_api), \
+         patch.object(DeviceLLMClient, "_vllm_call", side_effect=_vllm_with_one_decompose_fallback, autospec=True), \
+         patch.object(train_ppo_acds, "ROOT", tmp_path):
+        monkeypatch.setattr(sys, "argv", argv)
+        rc = train_ppo_acds.main()
+    assert rc == 0
+
+    seed42_dir = tmp_path / "checkpoints" / "ppo_real" / "seed_42"
+    manifest = json.loads((seed42_dir / "real_run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "REAL_WITH_PARSE_FALLBACKS"
+    assert manifest["contaminated_by_fallbacks"] is True
+    assert manifest["max_fallback_rate"] == pytest.approx(0.60)
+    assert manifest["provider_vs_fallback_summary"]["heuristic_fallback_outputs"] > 0
+    assert manifest["provider_vs_fallback_summary"]["contaminated_episodes"] > 0
+    assert "uav" in manifest["llm_verification_counters"]["domain_breakdown"]
+
+    # Verify run_ppo_eval --real surfaces status & flags consistently
+    ckpt = seed42_dir / "acds_policy.pt"
+    with patch.object(CloudLLMClient, "_api_call", side_effect=_fake_cloud_api), \
+         patch.object(DeviceLLMClient, "_vllm_call", side_effect=_vllm_with_one_decompose_fallback, autospec=True):
+        eval_res = run_ppo_eval.run_real_eval(
+            checkpoint_path=ckpt,
+            out_dir=seed42_dir,
+            seeds=[1],
+            max_steps=20,
+            allow_unpromoted=True,
+            max_fallback_rate=0.60,
+        )
+    assert eval_res["status"] == "REAL_WITH_PARSE_FALLBACKS"
+    assert eval_res["valid_real_eval"] is False
+    assert eval_res["accepted_real_eval"] is True

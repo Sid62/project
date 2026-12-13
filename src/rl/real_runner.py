@@ -22,6 +22,73 @@ DEFAULT_DEVICE_MODEL = "Qwen/Qwen2.5-3B-Instruct"
 DEFAULT_VLLM_BASE_URL = "http://127.0.0.1:8000/v1"
 
 
+def validate_max_fallback_rate(max_fallback_rate: float) -> float:
+    val = float(max_fallback_rate)
+    if not (0.0 <= val <= 1.0):
+        raise ValueError(f"--max-fallback-rate must be in [0.0, 1.0], got {max_fallback_rate}")
+    return val
+
+
+def compute_fallback_rates(counters: dict[str, Any]) -> tuple[float, float]:
+    """Compute (primary fallback_rate over structured requests, comparison rate over device calls)."""
+    fallbacks = int(counters.get("fallback_responses", 0))
+    structured = int(counters.get("structured_requests", 0))
+    device_calls = int(counters.get("device_real_calls", counters.get("device_api_calls", 0)))
+
+    if structured > 0:
+        primary_rate = float(fallbacks) / float(structured)
+    else:
+        primary_rate = 1.0 if fallbacks > 0 else 0.0
+
+    if device_calls > 0:
+        device_rate = float(fallbacks) / float(device_calls)
+    else:
+        device_rate = 1.0 if fallbacks > 0 else 0.0
+
+    return primary_rate, device_rate
+
+
+def compute_real_run_status(
+    counters: dict[str, Any],
+    *,
+    real_llm: bool = True,
+    max_fallback_rate: float = 0.0,
+) -> str:
+    """Classify real-LLM execution status consistently across episodes and runs.
+
+    Returns one of:
+      - "MOCK": non-real run
+      - "VALID": real-LLM run with zero mocks, zero cache hits, zero failures, and zero fallbacks
+      - "REAL_WITH_PARSE_FALLBACKS": real-LLM run with nonzero structured parse fallbacks
+        within an explicitly configured non-zero `max_fallback_rate`
+      - "INVALID": violates real-LLM invariants or exceeds `max_fallback_rate`
+    """
+    if not real_llm:
+        return "MOCK"
+
+    threshold = validate_max_fallback_rate(max_fallback_rate)
+
+    if (
+        int(counters.get("mock_responses", 0)) > 0
+        or int(counters.get("cache_hits", 0)) > 0
+        or int(counters.get("provider_failures", 0)) > 0
+        or int(counters.get("failed_episodes", 0)) > 0
+        or int(counters.get("cloud_real_calls", 0)) <= 0
+        or int(counters.get("device_real_calls", 0)) <= 0
+    ):
+        return "INVALID"
+
+    fallbacks = int(counters.get("fallback_responses", 0))
+    if fallbacks == 0:
+        return "VALID"
+
+    primary_rate, _ = compute_fallback_rates(counters)
+    if threshold <= 0.0 or primary_rate > threshold + 1e-12:
+        return "INVALID"
+
+    return "REAL_WITH_PARSE_FALLBACKS"
+
+
 def validate_real_llm_env(
     *,
     cloud_provider: str = DEFAULT_CLOUD_PROVIDER,
@@ -50,8 +117,10 @@ def extract_llm_verification(
     device_provider: str,
     device_model: str,
     vllm_base_url: str,
+    max_fallback_rate: float = 0.0,
 ) -> dict[str, Any]:
     """Build strict real-LLM provenance & verification counters from an executed orchestrator."""
+    threshold = validate_max_fallback_rate(max_fallback_rate)
     cu = orch.cloud_llm.usage
     du = aggregate_device_usage(orch.device_llms)
 
@@ -72,16 +141,50 @@ def extract_llm_verification(
     cloud_real_calls = int(cu.cloud_api_calls) if cu.mock_responses == 0 else 0
     device_real_calls = int(du.device_api_calls) if du.mock_responses == 0 else 0
 
-    is_valid = (
-        mock_responses == 0
-        and fallback_responses == 0
-        and provider_failures == 0
-        and cache_hits == 0
-        and cloud_real_calls > 0
-        and device_real_calls > 0
+    domain_breakdown: dict[str, dict[str, Any]] = {}
+    for domain, dc in orch.device_llms.items():
+        u = dc.usage
+        domain_breakdown[domain] = {
+            "device_api_calls": int(u.device_api_calls),
+            "structured_requests": int(u.structured_requests),
+            "structured_provider_successes": int(u.structured_provider_successes),
+            "decompose_requests": int(u.decompose_requests),
+            "decompose_fallbacks": int(u.decompose_fallbacks),
+            "form_coalitions_requests": int(u.form_coalitions_requests),
+            "form_coalitions_fallbacks": int(u.form_coalitions_fallbacks),
+            "fallback_responses": int(u.fallback_responses),
+            "mock_responses": int(u.mock_responses),
+            "provider_failures": int(u.provider_failures),
+            "cache_hits": int(u.cache_hits),
+            "measured_total_tokens": int(u.measured_total_tokens),
+            "estimated_total_tokens": int(u.estimated_total_tokens),
+            "operation_counts": {k: int(v) for k, v in u.operation_counts.items()},
+            "operation_fallbacks": {k: int(v) for k, v in u.operation_fallbacks.items()},
+        }
+
+    base_counters = {
+        "cloud_real_calls": cloud_real_calls,
+        "device_real_calls": device_real_calls,
+        "mock_responses": mock_responses,
+        "fallback_responses": fallback_responses,
+        "provider_failures": provider_failures,
+        "cache_hits": cache_hits,
+        "failed_episodes": 0,
+        "structured_requests": int(du.structured_requests),
+    }
+    fallback_rate, fallback_rate_vs_device_calls = compute_fallback_rates(base_counters)
+    status = compute_real_run_status(
+        base_counters,
+        real_llm=True,
+        max_fallback_rate=threshold,
     )
 
     return {
+        "status": status,
+        "is_valid": bool(status == "VALID"),
+        "is_accepted": bool(status in ("VALID", "REAL_WITH_PARSE_FALLBACKS")),
+        "contaminated_by_fallbacks": bool(fallback_responses > 0),
+        "max_fallback_rate": threshold,
         "cloud_provider": cloud_provider,
         "cloud_model": cloud_model,
         "device_provider": device_provider,
@@ -97,10 +200,21 @@ def extract_llm_verification(
         "device_estimated_tokens": int(du.estimated_total_tokens),
         "mock_responses": mock_responses,
         "fallback_responses": fallback_responses,
+        "heuristic_fallback_outputs": fallback_responses,
         "provider_failures": provider_failures,
         "cache_hits": cache_hits,
         "experience_reuse_hits": int(metrics_dict.get("experience_reuse_hits", 0)),
-        "is_valid": bool(is_valid),
+        "structured_requests": int(du.structured_requests),
+        "structured_provider_successes": int(du.structured_provider_successes),
+        "decompose_requests": int(du.decompose_requests),
+        "decompose_fallbacks": int(du.decompose_fallbacks),
+        "form_coalitions_requests": int(du.form_coalitions_requests),
+        "form_coalitions_fallbacks": int(du.form_coalitions_fallbacks),
+        "fallback_rate": fallback_rate,
+        "fallback_rate_vs_device_calls": fallback_rate_vs_device_calls,
+        "operation_counts": {k: int(v) for k, v in du.operation_counts.items()},
+        "operation_fallbacks": {k: int(v) for k, v in du.operation_fallbacks.items()},
+        "domain_breakdown": domain_breakdown,
     }
 
 
@@ -120,8 +234,10 @@ def run_real_episode(
     device_provider: str = DEFAULT_DEVICE_PROVIDER,
     device_model: str = DEFAULT_DEVICE_MODEL,
     vllm_base_url: str | None = None,
+    max_fallback_rate: float = 0.0,
 ) -> dict[str, Any]:
     """Run one isolated strict real-LLM episode with all caches/reuse disabled."""
+    threshold = validate_max_fallback_rate(max_fallback_rate)
     validate_real_llm_env(cloud_provider=cloud_provider, device_provider=device_provider)
     vllm_url = vllm_base_url or os.environ.get("VLLM_BASE_URL", DEFAULT_VLLM_BASE_URL)
 
@@ -210,18 +326,20 @@ def run_real_episode(
             device_provider=device_provider,
             device_model=device_model,
             vllm_base_url=vllm_url,
+            max_fallback_rate=threshold,
         )
 
-    if (
-        verification["mock_responses"] > 0
-        or verification["fallback_responses"] > 0
-        or verification["cache_hits"] > 0
-    ):
+    if verification["status"] == "INVALID":
         raise RuntimeError(
             "Strict real-LLM invariant violated: "
+            f"status={verification['status']}, "
             f"mock_responses={verification['mock_responses']}, "
             f"fallback_responses={verification['fallback_responses']}, "
-            f"cache_hits={verification['cache_hits']}"
+            f"structured_requests={verification['structured_requests']}, "
+            f"fallback_rate={verification['fallback_rate']:.4f}, "
+            f"max_fallback_rate={threshold:.4f}, "
+            f"cache_hits={verification['cache_hits']}, "
+            f"provider_failures={verification['provider_failures']}"
         )
 
     return {
@@ -230,4 +348,3 @@ def run_real_episode(
         "diagnostics": diag,
         "llm_verification": verification,
     }
-

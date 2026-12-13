@@ -79,6 +79,14 @@ class DeviceLLMUsage:
     mock_responses: int = 0
     fallback_responses: int = 0
     provider_failures: int = 0
+    structured_requests: int = 0
+    structured_provider_successes: int = 0
+    decompose_requests: int = 0
+    decompose_fallbacks: int = 0
+    form_coalitions_requests: int = 0
+    form_coalitions_fallbacks: int = 0
+    operation_counts: dict[str, int] = field(default_factory=dict)
+    operation_fallbacks: dict[str, int] = field(default_factory=dict)
 
     def record_measured_tokens(self, prompt_tokens: int, completion_tokens: int, total_tokens: int | None = None) -> None:
         tot = total_tokens if total_tokens is not None else (prompt_tokens + completion_tokens)
@@ -138,6 +146,14 @@ class DeviceLLMUsage:
         self.mock_responses = 0
         self.fallback_responses = 0
         self.provider_failures = 0
+        self.structured_requests = 0
+        self.structured_provider_successes = 0
+        self.decompose_requests = 0
+        self.decompose_fallbacks = 0
+        self.form_coalitions_requests = 0
+        self.form_coalitions_fallbacks = 0
+        self.operation_counts = {}
+        self.operation_fallbacks = {}
 
 
 @dataclass
@@ -246,6 +262,7 @@ class DeviceLLMClient:
             self.usage.device_api_calls += 1
             self.usage.api_calls = self.usage.device_api_calls
             self.usage.successful_calls += 1
+            self.usage.operation_counts[caller] = self.usage.operation_counts.get(caller, 0) + 1
 
             elapsed = time.perf_counter() - t_start
             self.usage.llm_wait_s += elapsed
@@ -315,6 +332,7 @@ class DeviceLLMClient:
             self.usage.device_api_calls += 1
             self.usage.api_calls = self.usage.device_api_calls
             self.usage.successful_calls += 1
+            self.usage.operation_counts[caller] = self.usage.operation_counts.get(caller, 0) + 1
 
             self.usage.llm_wait_s += elapsed
             self.usage.device_inference_time_s += elapsed
@@ -532,9 +550,12 @@ class DeviceLLMClient:
             f'Return JSON ONLY: {{"assignments": {{"T_0": ["{first_id}"], ...}}}}. '
             'Use only exact "id" strings listed.'
         )
+        self.usage.structured_requests += 1
+        self.usage.decompose_requests += 1
         raw = self.complete(prompt, caller="device_decompose")
         parsed = self._parse_json_response(raw)
         if isinstance(parsed, dict) and "assignments" in parsed and isinstance(parsed["assignments"], dict):
+            self.usage.structured_provider_successes += 1
             return parsed["assignments"]
         if isinstance(parsed, dict) and parsed:
             result = {}
@@ -542,9 +563,14 @@ class DeviceLLMClient:
                 if isinstance(k, str):
                     result[k] = v if isinstance(v, list) else [str(v)]
             if result:
+                self.usage.structured_provider_successes += 1
                 return result
         if not self.config.get("use_mock", True):
             self.usage.fallback_responses += 1
+            self.usage.decompose_fallbacks += 1
+            self.usage.operation_fallbacks["decompose"] = (
+                self.usage.operation_fallbacks.get("decompose", 0) + 1
+            )
         return self._mock_assignments_from_inputs(agents, subtasks)
 
     def form_coalitions(
@@ -563,14 +589,22 @@ class DeviceLLMClient:
             f"CQI matrix: {json.dumps(cqi_matrix or [])}\n"
             'Return JSON ONLY: {"coalitions": [{"coalition_id": 0, "members": ["uav_1"]}, ...]}'
         )
+        self.usage.structured_requests += 1
+        self.usage.form_coalitions_requests += 1
         raw = self.complete(prompt, caller="device_form_coalitions")
         parsed = self._parse_json_response(raw)
         if isinstance(parsed, dict) and "coalitions" in parsed and isinstance(parsed["coalitions"], list):
+            self.usage.structured_provider_successes += 1
             return parsed["coalitions"]
         if isinstance(parsed, list):
+            self.usage.structured_provider_successes += 1
             return parsed
         if not self.config.get("use_mock", True):
             self.usage.fallback_responses += 1
+            self.usage.form_coalitions_fallbacks += 1
+            self.usage.operation_fallbacks["form_coalitions"] = (
+                self.usage.operation_fallbacks.get("form_coalitions", 0) + 1
+            )
         return self._mock_coalitions_from_inputs(agents)
 
     def _parse_json_response(self, raw: str) -> dict[str, Any]:
@@ -812,7 +846,7 @@ class DeviceLLMClient:
                 f"Coalitions: {json.dumps(coalitions)}\n"
                 "Return JSON dispatch plan."
             )
-        raw = self.complete(prompt)
+        raw = self.complete(prompt, caller="dispatch")
         result = self._parse_json_response(raw)
         return result if result else {"dispatched": True}
 
@@ -841,7 +875,7 @@ class DeviceLLMClient:
                 f"State: {self._observations_json()}\n"
                 "Return JSON coordination plan."
             )
-        raw = self.complete(prompt)
+        raw = self.complete(prompt, caller="coordinate_locally")
         result = self._parse_json_response(raw)
         return result if result else {"action": "coordinate"}
 
@@ -885,7 +919,7 @@ class DeviceLLMClient:
                 f"D: {json.dumps(distance_matrix)}, Q: {json.dumps(cqi_matrix)}\n"
                 'Return JSON: {"coalitions": [...]}'
             )
-        raw = self.complete(prompt)
+        raw = self.complete(prompt, caller="reallocate_remaining")
         result = self._parse_json_response(raw)
         return result.get("coalitions", [])
 
@@ -918,6 +952,16 @@ def aggregate_device_usage(device_llms: dict[str, DeviceLLMClient]) -> DeviceLLM
         total.mock_responses += client.usage.mock_responses
         total.fallback_responses += client.usage.fallback_responses
         total.provider_failures += client.usage.provider_failures
+        total.structured_requests += client.usage.structured_requests
+        total.structured_provider_successes += client.usage.structured_provider_successes
+        total.decompose_requests += client.usage.decompose_requests
+        total.decompose_fallbacks += client.usage.decompose_fallbacks
+        total.form_coalitions_requests += client.usage.form_coalitions_requests
+        total.form_coalitions_fallbacks += client.usage.form_coalitions_fallbacks
+        for op, cnt in client.usage.operation_counts.items():
+            total.operation_counts[op] = total.operation_counts.get(op, 0) + int(cnt)
+        for op, cnt in client.usage.operation_fallbacks.items():
+            total.operation_fallbacks[op] = total.operation_fallbacks.get(op, 0) + int(cnt)
     non_zero_readings = [c.usage.memory_mb for c in device_llms.values() if c.usage.memory_mb > 0]
     total.memory_mb = max(non_zero_readings) if non_zero_readings else 0.0
 

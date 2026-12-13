@@ -15,7 +15,7 @@ from src.rl.ppo_acds.workers import model_to_numpy_state, run_tasks
 
 def aggregate_llm_verifications(results: list[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate real-LLM verification counters across episode results."""
-    agg = {
+    agg: dict[str, Any] = {
         "episodes": len(results),
         "cloud_real_calls": 0,
         "device_real_calls": 0,
@@ -27,9 +27,21 @@ def aggregate_llm_verifications(results: list[dict[str, Any]]) -> dict[str, Any]
         "device_estimated_tokens": 0,
         "mock_responses": 0,
         "fallback_responses": 0,
+        "heuristic_fallback_outputs": 0,
         "provider_failures": 0,
         "cache_hits": 0,
         "experience_reuse_hits": 0,
+        "structured_requests": 0,
+        "structured_provider_successes": 0,
+        "decompose_requests": 0,
+        "decompose_fallbacks": 0,
+        "form_coalitions_requests": 0,
+        "form_coalitions_fallbacks": 0,
+        "contaminated_episodes": 0,
+        "clean_episodes": 0,
+        "operation_counts": {},
+        "operation_fallbacks": {},
+        "domain_breakdown": {},
     }
     for r in results:
         v = r.get("llm_verification")
@@ -46,11 +58,74 @@ def aggregate_llm_verifications(results: list[dict[str, Any]]) -> dict[str, Any]
             "device_estimated_tokens",
             "mock_responses",
             "fallback_responses",
+            "heuristic_fallback_outputs",
             "provider_failures",
             "cache_hits",
             "experience_reuse_hits",
+            "structured_requests",
+            "structured_provider_successes",
+            "decompose_requests",
+            "decompose_fallbacks",
+            "form_coalitions_requests",
+            "form_coalitions_fallbacks",
         ):
             agg[k] += int(v.get(k, 0))
+        if int(v.get("fallback_responses", 0)) > 0:
+            agg["contaminated_episodes"] += 1
+        elif v.get("status") == "VALID":
+            agg["clean_episodes"] += 1
+
+        for op, cnt in (v.get("operation_counts") or {}).items():
+            agg["operation_counts"][op] = agg["operation_counts"].get(op, 0) + int(cnt)
+        for op, cnt in (v.get("operation_fallbacks") or {}).items():
+            agg["operation_fallbacks"][op] = agg["operation_fallbacks"].get(op, 0) + int(cnt)
+        for dom, d_stats in (v.get("domain_breakdown") or {}).items():
+            dst = agg["domain_breakdown"].setdefault(
+                dom,
+                {
+                    "device_api_calls": 0,
+                    "structured_requests": 0,
+                    "structured_provider_successes": 0,
+                    "decompose_requests": 0,
+                    "decompose_fallbacks": 0,
+                    "form_coalitions_requests": 0,
+                    "form_coalitions_fallbacks": 0,
+                    "fallback_responses": 0,
+                    "mock_responses": 0,
+                    "provider_failures": 0,
+                    "cache_hits": 0,
+                    "measured_total_tokens": 0,
+                    "estimated_total_tokens": 0,
+                    "operation_counts": {},
+                    "operation_fallbacks": {},
+                },
+            )
+            for dk in (
+                "device_api_calls",
+                "structured_requests",
+                "structured_provider_successes",
+                "decompose_requests",
+                "decompose_fallbacks",
+                "form_coalitions_requests",
+                "form_coalitions_fallbacks",
+                "fallback_responses",
+                "mock_responses",
+                "provider_failures",
+                "cache_hits",
+                "measured_total_tokens",
+                "estimated_total_tokens",
+            ):
+                dst[dk] += int(d_stats.get(dk, 0))
+            for op, cnt in (d_stats.get("operation_counts") or {}).items():
+                dst["operation_counts"][op] = dst["operation_counts"].get(op, 0) + int(cnt)
+            for op, cnt in (d_stats.get("operation_fallbacks") or {}).items():
+                dst["operation_fallbacks"][op] = dst["operation_fallbacks"].get(op, 0) + int(cnt)
+
+    sr = agg["structured_requests"]
+    fb = agg["fallback_responses"]
+    dc = agg["device_real_calls"]
+    agg["fallback_rate"] = (float(fb) / float(sr)) if sr > 0 else (1.0 if fb > 0 else 0.0)
+    agg["fallback_rate_vs_device_calls"] = (float(fb) / float(dc)) if dc > 0 else (1.0 if fb > 0 else 0.0)
     return agg
 
 

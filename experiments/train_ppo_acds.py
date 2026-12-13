@@ -53,6 +53,9 @@ from src.rl.real_runner import (
     DEFAULT_DEVICE_MODEL,
     DEFAULT_DEVICE_PROVIDER,
     DEFAULT_VLLM_BASE_URL,
+    compute_fallback_rates,
+    compute_real_run_status,
+    validate_max_fallback_rate,
     validate_real_llm_env,
 )
 
@@ -78,7 +81,7 @@ def _next_attempt(out_dir: Path) -> int:
         return 1
 
 
-def _empty_llm_counters() -> dict[str, int]:
+def _empty_llm_counters() -> dict[str, Any]:
     return {
         "episodes": 0,
         "cloud_real_calls": 0,
@@ -91,14 +94,28 @@ def _empty_llm_counters() -> dict[str, int]:
         "device_estimated_tokens": 0,
         "mock_responses": 0,
         "fallback_responses": 0,
+        "heuristic_fallback_outputs": 0,
         "provider_failures": 0,
         "cache_hits": 0,
         "experience_reuse_hits": 0,
+        "structured_requests": 0,
+        "structured_provider_successes": 0,
+        "decompose_requests": 0,
+        "decompose_fallbacks": 0,
+        "form_coalitions_requests": 0,
+        "form_coalitions_fallbacks": 0,
+        "contaminated_episodes": 0,
+        "clean_episodes": 0,
+        "fallback_rate": 0.0,
+        "fallback_rate_vs_device_calls": 0.0,
+        "operation_counts": {},
+        "operation_fallbacks": {},
+        "domain_breakdown": {},
         "failed_episodes": 0,
     }
 
 
-def _merge_llm_counters(dst: dict[str, int], src: dict[str, Any]) -> None:
+def _merge_llm_counters(dst: dict[str, Any], src: dict[str, Any]) -> None:
     for k in (
         "episodes",
         "cloud_real_calls",
@@ -111,11 +128,75 @@ def _merge_llm_counters(dst: dict[str, int], src: dict[str, Any]) -> None:
         "device_estimated_tokens",
         "mock_responses",
         "fallback_responses",
+        "heuristic_fallback_outputs",
         "provider_failures",
         "cache_hits",
         "experience_reuse_hits",
+        "structured_requests",
+        "structured_provider_successes",
+        "decompose_requests",
+        "decompose_fallbacks",
+        "form_coalitions_requests",
+        "form_coalitions_fallbacks",
+        "contaminated_episodes",
+        "clean_episodes",
     ):
         dst[k] = dst.get(k, 0) + int(src.get(k, 0))
+
+    op_counts = dst.setdefault("operation_counts", {})
+    for op, cnt in (src.get("operation_counts") or {}).items():
+        op_counts[op] = op_counts.get(op, 0) + int(cnt)
+
+    op_fb = dst.setdefault("operation_fallbacks", {})
+    for op, cnt in (src.get("operation_fallbacks") or {}).items():
+        op_fb[op] = op_fb.get(op, 0) + int(cnt)
+
+    dom_map = dst.setdefault("domain_breakdown", {})
+    for dom, d_stats in (src.get("domain_breakdown") or {}).items():
+        d_dst = dom_map.setdefault(
+            dom,
+            {
+                "device_api_calls": 0,
+                "structured_requests": 0,
+                "structured_provider_successes": 0,
+                "decompose_requests": 0,
+                "decompose_fallbacks": 0,
+                "form_coalitions_requests": 0,
+                "form_coalitions_fallbacks": 0,
+                "fallback_responses": 0,
+                "mock_responses": 0,
+                "provider_failures": 0,
+                "cache_hits": 0,
+                "measured_total_tokens": 0,
+                "estimated_total_tokens": 0,
+                "operation_counts": {},
+                "operation_fallbacks": {},
+            },
+        )
+        for dk in (
+            "device_api_calls",
+            "structured_requests",
+            "structured_provider_successes",
+            "decompose_requests",
+            "decompose_fallbacks",
+            "form_coalitions_requests",
+            "form_coalitions_fallbacks",
+            "fallback_responses",
+            "mock_responses",
+            "provider_failures",
+            "cache_hits",
+            "measured_total_tokens",
+            "estimated_total_tokens",
+        ):
+            d_dst[dk] += int(d_stats.get(dk, 0))
+        for op, cnt in (d_stats.get("operation_counts") or {}).items():
+            d_dst["operation_counts"][op] = d_dst["operation_counts"].get(op, 0) + int(cnt)
+        for op, cnt in (d_stats.get("operation_fallbacks") or {}).items():
+            d_dst["operation_fallbacks"][op] = d_dst["operation_fallbacks"].get(op, 0) + int(cnt)
+
+    p_rate, d_rate = compute_fallback_rates(dst)
+    dst["fallback_rate"] = p_rate
+    dst["fallback_rate_vs_device_calls"] = d_rate
 
 
 def _record_episode_logs(
@@ -139,12 +220,18 @@ def _record_episode_logs(
             "steps": int(m.get("steps", 0)),
             "success_rate": float(m.get("success_rate", 0.0)),
             "episode_return": round(ep_ret, 5) if ep_ret is not None else None,
+            "status": v.get("status", ""),
+            "contaminated_by_fallbacks": bool(v.get("contaminated_by_fallbacks", False)),
             "cloud_provider": v.get("cloud_provider", ""),
             "cloud_model": v.get("cloud_model", ""),
             "device_provider": v.get("device_provider", ""),
             "device_model": v.get("device_model", ""),
             "cloud_real_calls": int(v.get("cloud_real_calls", 0)),
             "device_real_calls": int(v.get("device_real_calls", 0)),
+            "structured_requests": int(v.get("structured_requests", 0)),
+            "structured_provider_successes": int(v.get("structured_provider_successes", 0)),
+            "fallback_rate": float(v.get("fallback_rate", 0.0)),
+            "fallback_rate_vs_device_calls": float(v.get("fallback_rate_vs_device_calls", 0.0)),
             "cloud_measured_tokens": int(v.get("cloud_measured_tokens", 0)),
             "cloud_estimated_tokens": int(v.get("cloud_estimated_tokens", 0)),
             "device_measured_tokens": int(v.get("device_measured_tokens", 0)),
@@ -153,31 +240,34 @@ def _record_episode_logs(
             "cloud_failed_attempts": int(v.get("cloud_failed_attempts", 0)),
             "mock_responses": int(v.get("mock_responses", 0)),
             "fallback_responses": int(v.get("fallback_responses", 0)),
+            "heuristic_fallback_outputs": int(v.get("heuristic_fallback_outputs", 0)),
             "provider_failures": int(v.get("provider_failures", 0)),
+            "operation_counts": dict(v.get("operation_counts") or {}),
+            "operation_fallbacks": dict(v.get("operation_fallbacks") or {}),
+            "domain_breakdown": dict(v.get("domain_breakdown") or {}),
         }
         episode_logs.append(rec)
         if v:
             print(
                 f"  [REAL-EP {stage} it={iteration}] {rec['scenario']} seed={rec['seed']} "
-                f"succ={rec['success_rate']:.2f}% cloud_calls={rec['cloud_real_calls']} "
-                f"dev_calls={rec['device_real_calls']} mock={rec['mock_responses']} "
-                f"fallback={rec['fallback_responses']} cache={rec['cache_hits']}"
+                f"status={rec['status']} succ={rec['success_rate']:.2f}% "
+                f"cloud_calls={rec['cloud_real_calls']} dev_calls={rec['device_real_calls']} "
+                f"struct={rec['structured_requests']} fb={rec['fallback_responses']} "
+                f"fb_rate={rec['fallback_rate']:.4f} mock={rec['mock_responses']} cache={rec['cache_hits']}"
             )
 
 
-def _compute_real_status(counters: dict[str, int], *, real_llm: bool) -> str:
-    if not real_llm:
-        return "MOCK"
-    ok = (
-        counters.get("mock_responses", 0) == 0
-        and counters.get("fallback_responses", 0) == 0
-        and counters.get("cache_hits", 0) == 0
-        and counters.get("provider_failures", 0) == 0
-        and counters.get("failed_episodes", 0) == 0
-        and counters.get("cloud_real_calls", 0) > 0
-        and counters.get("device_real_calls", 0) > 0
+def _compute_real_status(
+    counters: dict[str, Any],
+    *,
+    real_llm: bool,
+    max_fallback_rate: float = 0.0,
+) -> str:
+    return compute_real_run_status(
+        counters,
+        real_llm=real_llm,
+        max_fallback_rate=max_fallback_rate,
     )
-    return "VALID" if ok else "INVALID"
 
 
 def _software_hardware_info() -> dict[str, Any]:
@@ -209,11 +299,19 @@ def _write_manifest(
     best_val_summary: dict[str, Any],
     log_rows: list[dict[str, Any]],
     episode_logs: list[dict[str, Any]],
-    llm_counters: dict[str, int],
+    llm_counters: dict[str, Any],
     last_iteration: int,
     failure_info: str | None = None,
 ) -> Path:
-    status = _compute_real_status(llm_counters, real_llm=bool(args.real_llm))
+    max_fb_rate = float(getattr(args, "max_fallback_rate", 0.0))
+    p_rate, d_rate = compute_fallback_rates(llm_counters)
+    llm_counters["fallback_rate"] = p_rate
+    llm_counters["fallback_rate_vs_device_calls"] = d_rate
+    status = _compute_real_status(
+        llm_counters,
+        real_llm=bool(args.real_llm),
+        max_fallback_rate=max_fb_rate,
+    )
     if failure_info is not None and args.real_llm:
         status = "INVALID"
 
@@ -226,13 +324,31 @@ def _write_manifest(
         "device_model": real_llm_config.get("device_model", DEFAULT_DEVICE_MODEL),
         "vllm_base_url": real_llm_config.get("vllm_base_url", DEFAULT_VLLM_BASE_URL),
         "strict_no_cache_no_reuse": bool(args.real_llm),
+        "max_fallback_rate": max_fb_rate,
+        "decentralized_global_device_attribution": (
+            "DecentralizedHybridCoordinator.device_llm returns the first registered domain client "
+            "(uav, per fleet insertion order in create_fleet_from_scenario); domain_breakdown tracks all domains."
+        ),
+    }
+    provider_vs_fallback_summary = {
+        "cloud_provider_calls": int(llm_counters.get("cloud_real_calls", 0)),
+        "device_provider_calls": int(llm_counters.get("device_real_calls", 0)),
+        "structured_requests": int(llm_counters.get("structured_requests", 0)),
+        "structured_provider_successes": int(llm_counters.get("structured_provider_successes", 0)),
+        "heuristic_fallback_outputs": int(llm_counters.get("fallback_responses", 0)),
+        "fallback_rate_vs_structured": p_rate,
+        "fallback_rate_vs_device_calls": d_rate,
+        "contaminated_episodes": int(llm_counters.get("contaminated_episodes", 0)),
+        "clean_episodes": int(llm_counters.get("clean_episodes", 0)),
     }
     manifest = {
         "status": status,
+        "contaminated_by_fallbacks": bool(int(llm_counters.get("fallback_responses", 0)) > 0),
         "failure_info": failure_info,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "ppo_run_seed": int(args.seed),
         "real_llm": bool(args.real_llm),
+        "max_fallback_rate": max_fb_rate,
         "bc_settings": {
             "bc_seeds_per_scenario": int(args.bc_seeds),
             "bc_train_seeds": [int(s) for s in bc_train_seeds],
@@ -275,6 +391,7 @@ def _write_manifest(
             "latest_iteration_row": log_rows[-1] if log_rows else None,
         },
         "llm_verification_counters": dict(llm_counters),
+        "provider_vs_fallback_summary": provider_vs_fallback_summary,
         "episode_logs": episode_logs,
         "git_hash": _git_hash(),
         "checkpoints": {
@@ -302,7 +419,7 @@ def _write_csv(log_csv_path: Path, fieldnames: list[str], log_rows: list[dict[st
         writer.writerows(log_rows)
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train PPO-ACDS switching policy.")
     parser.add_argument("--stage", choices=["collect_bc", "bc", "ppo", "all"], default="all")
     parser.add_argument("--workers", type=int, default=4)
@@ -334,9 +451,22 @@ def main() -> int:
         "--vllm-base-url",
         default=os.environ.get("VLLM_BASE_URL", DEFAULT_VLLM_BASE_URL),
     )
+    parser.add_argument(
+        "--max-fallback-rate",
+        type=float,
+        default=0.0,
+        help="Max allowed parse-failure fallback rate (fallbacks / structured_requests); default 0.0 (strict).",
+    )
+    return parser
+
+
+def main() -> int:
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     import torch
+
+    validate_max_fallback_rate(args.max_fallback_rate)
 
     if args.val_seeds_count < 1 or args.val_seeds_count > len(VAL_SEEDS):
         raise ValueError(f"--val-seeds-count must be in [1, {len(VAL_SEEDS)}], got {args.val_seeds_count}")
@@ -364,6 +494,7 @@ def main() -> int:
             "device_provider": args.device_provider,
             "device_model": args.device_model,
             "vllm_base_url": args.vllm_base_url,
+            "max_fallback_rate": float(args.max_fallback_rate),
         }
 
     th = get_thresholds()
@@ -878,9 +1009,13 @@ def main() -> int:
             last_iteration=last_completed_iter,
         )
         if args.real_llm:
-            status = _compute_real_status(llm_counters, real_llm=True)
+            status = _compute_real_status(
+                llm_counters,
+                real_llm=True,
+                max_fallback_rate=float(args.max_fallback_rate),
+            )
             print(f"[REAL-LLM] Manifest written to {manifest_p} (status={status})")
-            if status != "VALID":
+            if status == "INVALID":
                 raise RuntimeError(f"Real-LLM run marked INVALID: {llm_counters}")
 
     except Exception as exc:

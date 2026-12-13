@@ -27,7 +27,10 @@ from src.rl.real_runner import (
     DEFAULT_DEVICE_MODEL,
     DEFAULT_DEVICE_PROVIDER,
     DEFAULT_VLLM_BASE_URL,
+    compute_fallback_rates,
+    compute_real_run_status,
     run_real_episode,
+    validate_max_fallback_rate,
     validate_real_llm_env,
 )
 
@@ -45,8 +48,10 @@ def run_real_eval(
     device_provider: str = DEFAULT_DEVICE_PROVIDER,
     device_model: str = DEFAULT_DEVICE_MODEL,
     vllm_base_url: str | None = None,
+    max_fallback_rate: float = 0.0,
 ) -> dict[str, Any]:
     """Run paired A5 vs A6 evaluation with strict real NVIDIA + vLLM inference."""
+    threshold = validate_max_fallback_rate(max_fallback_rate)
     validate_real_llm_env(cloud_provider=cloud_provider, device_provider=device_provider)
     vllm_url = vllm_base_url or os.environ.get("VLLM_BASE_URL", DEFAULT_VLLM_BASE_URL)
     th = get_thresholds()
@@ -59,7 +64,7 @@ def run_real_eval(
     )
 
     rows: list[dict[str, Any]] = []
-    totals = {
+    totals: dict[str, Any] = {
         "cloud_real_calls": 0,
         "device_real_calls": 0,
         "cloud_network_calls": 0,
@@ -70,9 +75,21 @@ def run_real_eval(
         "device_estimated_tokens": 0,
         "mock_responses": 0,
         "fallback_responses": 0,
+        "heuristic_fallback_outputs": 0,
         "provider_failures": 0,
         "cache_hits": 0,
         "experience_reuse_hits": 0,
+        "structured_requests": 0,
+        "structured_provider_successes": 0,
+        "decompose_requests": 0,
+        "decompose_fallbacks": 0,
+        "form_coalitions_requests": 0,
+        "form_coalitions_fallbacks": 0,
+        "contaminated_episodes": 0,
+        "clean_episodes": 0,
+        "operation_counts": {},
+        "operation_fallbacks": {},
+        "domain_breakdown": {},
         "ppo_fallbacks": 0,
         "hard_guard_violations": 0,
         "failed_episodes": 0,
@@ -109,6 +126,7 @@ def run_real_eval(
                     device_provider=device_provider,
                     device_model=device_model,
                     vllm_base_url=vllm_url,
+                    max_fallback_rate=threshold,
                 )
                 v = res["llm_verification"]
                 for k in (
@@ -122,12 +140,48 @@ def run_real_eval(
                     "device_estimated_tokens",
                     "mock_responses",
                     "fallback_responses",
+                    "heuristic_fallback_outputs",
                     "provider_failures",
                     "cache_hits",
                     "experience_reuse_hits",
+                    "structured_requests",
+                    "structured_provider_successes",
+                    "decompose_requests",
+                    "decompose_fallbacks",
+                    "form_coalitions_requests",
+                    "form_coalitions_fallbacks",
                 ):
                     totals[k] += int(v.get(k, 0))
-                if not v.get("is_valid", False):
+                if int(v.get("fallback_responses", 0)) > 0:
+                    totals["contaminated_episodes"] += 1
+                elif v.get("status") == "VALID":
+                    totals["clean_episodes"] += 1
+                for op, cnt in (v.get("operation_counts") or {}).items():
+                    totals["operation_counts"][op] = totals["operation_counts"].get(op, 0) + int(cnt)
+                for op, cnt in (v.get("operation_fallbacks") or {}).items():
+                    totals["operation_fallbacks"][op] = totals["operation_fallbacks"].get(op, 0) + int(cnt)
+                for dom, d_stats in (v.get("domain_breakdown") or {}).items():
+                    d_dst = totals["domain_breakdown"].setdefault(
+                        dom,
+                        {
+                            "device_api_calls": 0,
+                            "structured_requests": 0,
+                            "structured_provider_successes": 0,
+                            "decompose_requests": 0,
+                            "decompose_fallbacks": 0,
+                            "form_coalitions_requests": 0,
+                            "form_coalitions_fallbacks": 0,
+                            "fallback_responses": 0,
+                            "mock_responses": 0,
+                            "provider_failures": 0,
+                            "cache_hits": 0,
+                            "measured_total_tokens": 0,
+                            "estimated_total_tokens": 0,
+                        },
+                    )
+                    for dk in list(d_dst.keys()):
+                        d_dst[dk] += int(d_stats.get(dk, 0))
+                if not v.get("is_accepted", False):
                     totals["failed_episodes"] += 1
                 recs[cfg_name] = res
 
@@ -203,21 +257,29 @@ def run_real_eval(
             "override_rate": (float(tot_ovr) / float(tot_pz)) if tot_pz > 0 else 0.0,
         }
 
-    valid_real_eval = bool(
-        rows
-        and totals["mock_responses"] == 0
-        and totals["fallback_responses"] == 0
-        and totals["provider_failures"] == 0
-        and totals["cache_hits"] == 0
-        and totals["failed_episodes"] == 0
-        and totals["ppo_fallbacks"] == 0
-        and totals["hard_guard_violations"] == 0
-        and totals["cloud_real_calls"] > 0
-        and totals["device_real_calls"] > 0
+    p_rate, d_rate = compute_fallback_rates(totals)
+    totals["fallback_rate"] = p_rate
+    totals["fallback_rate_vs_device_calls"] = d_rate
+    eval_status = compute_real_run_status(
+        totals,
+        real_llm=True,
+        max_fallback_rate=threshold,
     )
+    if (
+        not rows
+        or totals["ppo_fallbacks"] > 0
+        or totals["hard_guard_violations"] > 0
+    ):
+        eval_status = "INVALID"
+
+    valid_real_eval = bool(eval_status == "VALID")
+    accepted_real_eval = bool(eval_status in ("VALID", "REAL_WITH_PARSE_FALLBACKS"))
 
     payload = {
+        "status": eval_status,
         "valid_real_eval": valid_real_eval,
+        "accepted_real_eval": accepted_real_eval,
+        "max_fallback_rate": threshold,
         "checkpoint": str(checkpoint_path),
         "checkpoint_promoted": bool(ckpt_meta.get("promoted", False)),
         "provider_config": {
@@ -228,6 +290,7 @@ def run_real_eval(
             "device_model": device_model,
             "vllm_base_url": vllm_url,
             "strict_no_cache_no_reuse": True,
+            "max_fallback_rate": threshold,
         },
         "llm_verification_totals": totals,
         "summary_by_scenario": summary_by_scenario,
@@ -237,19 +300,19 @@ def run_real_eval(
     out_dir.mkdir(parents=True, exist_ok=True)
     out_file = out_dir / "ppo_eval_real_results.json"
     out_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(f"Saved real-LLM paired results ({len(rows)} pairs, valid={valid_real_eval}) to {out_file}")
+    print(f"Saved real-LLM paired results ({len(rows)} pairs, status={eval_status}, valid={valid_real_eval}) to {out_file}")
     for sc, st in summary_by_scenario.items():
         print(
             f"  {sc:14s}: A5={st['a5_success_mean']:6.2f}% "
             f"vs A6={st['a6_success_mean']:6.2f}% (Δ={st['delta_pp']:+.2f} pp)"
         )
 
-    if not valid_real_eval:
+    if eval_status == "INVALID":
         raise RuntimeError(f"Real-LLM evaluation marked INVALID: {totals}")
     return payload
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate A5 vs A6 (PPO-ACDS) and run §5 gate.")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--mock", action="store_true", default=True, help="Run mock-LLM gate (default).")
@@ -269,6 +332,17 @@ def main() -> int:
         "--vllm-base-url",
         default=os.environ.get("VLLM_BASE_URL", DEFAULT_VLLM_BASE_URL),
     )
+    parser.add_argument(
+        "--max-fallback-rate",
+        type=float,
+        default=0.0,
+        help="Max allowed parse-failure fallback rate (fallbacks / structured_requests); default 0.0 (strict).",
+    )
+    return parser
+
+
+def main() -> int:
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     if args.real:
@@ -284,6 +358,7 @@ def main() -> int:
             device_provider=args.device_provider,
             device_model=args.device_model,
             vllm_base_url=args.vllm_base_url,
+            max_fallback_rate=args.max_fallback_rate,
         )
         return 0
 
