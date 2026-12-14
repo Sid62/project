@@ -1,0 +1,3 @@
+iteration,mean_return,logistics_success,inspection_success,search_rescue_success,mean_success,mean_switches,mean_cloud_calls,override_rate,approx_kl,kl_ref,entropy,clip_fraction,explained_variance,lr,val_success,val_delta_pp
+1,-0.57333,0.0,0.0,0.0,0.0,2.6667,4.0,0.42105,0.000146,0.000147,0.69157,0.0,-16.10712,0.0003,0.0000,-5.4167
+2,0.53778,33.33,0.0,0.0,11.11,2.6667,4.0,0.28571,2e-06,0.000332,0.68969,0.0,-0.12164,0.00015,0.0000,-5.4167
