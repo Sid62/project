@@ -32,8 +32,10 @@ from src.rl.ppo_acds.bc import (
     train_bc,
 )
 from src.rl.ppo_acds.buffer import RolloutBatch
+from src.rl.ppo_acds.features import OBS_DIM
 from src.rl.ppo_acds.policy import (
     RunningNorm,
+    build_actor_critic,
     compute_thresholds_hash,
     load_checkpoint,
     save_checkpoint,
@@ -368,11 +370,12 @@ def _write_manifest(
         "bc_settings": {
             "bc_seeds_per_scenario": int(args.bc_seeds),
             "bc_train_seeds": [int(s) for s in bc_train_seeds],
-            "scenarios": list(SCENARIOS),
+            "scenarios": list(getattr(args, "scenarios", SCENARIOS)),
             "gamma": hp.gamma,
         },
         "ppo_settings": {
             "iterations": int(args.iterations),
+            "iterations_per_run": int(args.iterations_per_run) if getattr(args, "iterations_per_run", None) is not None else None,
             "episodes_per_iter": int(args.episodes_per_iter),
             "eval_interval": int(args.eval_interval),
             "max_steps": int(args.max_steps),
@@ -424,22 +427,165 @@ def _write_manifest(
         },
     }
     manifest_path = out_dir / "real_run_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    tmp_manifest = manifest_path.with_name(f".{manifest_path.name}.tmp.{os.getpid()}")
+    try:
+        tmp_manifest.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        os.replace(tmp_manifest, manifest_path)
+    except Exception:
+        if tmp_manifest.exists():
+            tmp_manifest.unlink(missing_ok=True)
+        raise
     return manifest_path
 
 
 def _write_csv(log_csv_path: Path, fieldnames: list[str], log_rows: list[dict[str, Any]]) -> None:
-    with open(log_csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(log_rows)
+    tmp_csv = log_csv_path.with_name(f".{log_csv_path.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp_csv, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(log_rows)
+        os.replace(tmp_csv, log_csv_path)
+    except Exception:
+        if tmp_csv.exists():
+            tmp_csv.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_save_npz(npz_path: Path, **arrays: Any) -> None:
+    tmp_npz = npz_path.with_name(f".{npz_path.stem}.tmp.{os.getpid()}.npz")
+    try:
+        np.savez_compressed(tmp_npz, **arrays)
+        with np.load(tmp_npz) as check:
+            _ = list(check.files)
+        os.replace(tmp_npz, npz_path)
+    except Exception:
+        if tmp_npz.exists():
+            tmp_npz.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_save_trainer_state(trainer_state_path: Path, trainer_state: dict[str, Any]) -> None:
+    import torch
+
+    required_keys = (
+        "iteration",
+        "attempt",
+        "seed",
+        "real_llm",
+        "model_state_dict",
+        "ref_model_state_dict",
+        "optimizer_state_dict",
+        "norm_state",
+        "ref_norm_state",
+        "sample_rng_state",
+        "update_rng_state",
+        "best_model_state",
+        "best_norm_state",
+        "log_rows",
+        "run_config_signature",
+    )
+    tmp_path = trainer_state_path.with_name(f".{trainer_state_path.name}.tmp.{os.getpid()}")
+    try:
+        torch.save(trainer_state, tmp_path)
+        verified = torch.load(tmp_path, map_location="cpu", weights_only=False)
+        if not isinstance(verified, dict):
+            raise RuntimeError(f"Saved trainer state is not a dict: {tmp_path}")
+        missing = [k for k in required_keys if k not in verified]
+        if missing:
+            raise RuntimeError(f"Saved trainer state missing required keys {missing}: {tmp_path}")
+        os.replace(tmp_path, trainer_state_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _build_run_config_signature(
+    *,
+    args: argparse.Namespace,
+    active_scenarios: tuple[str, ...],
+    val_seeds: list[int],
+    hp: PPOHyperparams,
+    th_hash: str,
+    real_llm_config: dict[str, Any],
+) -> dict[str, Any]:
+    sig: dict[str, Any] = {
+        "seed": int(args.seed),
+        "real_llm": bool(args.real_llm),
+        "scenarios": list(active_scenarios),
+        "bc_seeds": int(args.bc_seeds),
+        "val_seeds_count": int(args.val_seeds_count),
+        "val_seeds": [int(s) for s in val_seeds],
+        "total_iterations": int(args.iterations),
+        "episodes_per_iter": int(args.episodes_per_iter),
+        "eval_interval": int(args.eval_interval),
+        "max_steps": int(args.max_steps),
+        "thresholds_hash": str(th_hash),
+        "hyperparameters": {
+            "gamma": float(hp.gamma),
+            "gae_lambda": float(hp.gae_lambda),
+            "clip_eps": float(hp.clip_eps),
+            "lr": float(hp.lr),
+            "entropy_coef_start": float(hp.entropy_coef_start),
+            "entropy_coef_end": float(hp.entropy_coef_end),
+            "value_coef": float(hp.value_coef),
+            "max_grad_norm": float(hp.max_grad_norm),
+            "epochs": int(hp.epochs),
+            "minibatch_size": int(hp.minibatch_size),
+            "target_kl": float(hp.target_kl),
+            "kl_ref_coef": float(hp.kl_ref_coef),
+            "hidden_dim": int(hp.hidden_dim),
+        },
+    }
+    if args.real_llm:
+        sig["real_llm_config"] = {
+            "cloud_provider": real_llm_config.get("cloud_provider"),
+            "cloud_model": real_llm_config.get("cloud_model"),
+            "cloud_base_url": real_llm_config.get("cloud_base_url"),
+            "device_provider": real_llm_config.get("device_provider"),
+            "device_model": real_llm_config.get("device_model"),
+            "max_fallback_rate": float(real_llm_config.get("max_fallback_rate", 0.0)),
+        }
+    return sig
+
+
+def _verify_resume_compatibility(saved_state: dict[str, Any], current_sig: dict[str, Any]) -> None:
+    if int(saved_state.get("seed", current_sig["seed"])) != current_sig["seed"]:
+        raise ValueError(
+            f"Resume seed mismatch: checkpoint seed={saved_state.get('seed')}, CLI seed={current_sig['seed']}"
+        )
+    if bool(saved_state.get("real_llm", False)) != current_sig["real_llm"]:
+        raise ValueError(
+            f"Resume mode mismatch: checkpoint real_llm={saved_state.get('real_llm')}, CLI real_llm={current_sig['real_llm']}"
+        )
+    saved_sig = saved_state.get("run_config_signature")
+    if saved_sig is None:
+        return
+    mismatches: list[str] = []
+    for key, cur_val in current_sig.items():
+        if key not in saved_sig:
+            mismatches.append(f"{key}: saved=<missing>, current={cur_val!r}")
+        elif saved_sig[key] != cur_val:
+            mismatches.append(f"{key}: saved={saved_sig[key]!r}, current={cur_val!r}")
+    if mismatches:
+        raise ValueError(
+            "Resume configuration mismatch (pass matching parameters or --fresh to start over): "
+            + "; ".join(mismatches)
+        )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train PPO-ACDS switching policy.")
     parser.add_argument("--stage", choices=["collect_bc", "bc", "ppo", "all"], default="all")
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--iterations", type=int, default=40)
+    parser.add_argument("--iterations", type=int, default=40, help="Total training iteration target.")
+    parser.add_argument(
+        "--iterations-per-run",
+        type=int,
+        default=None,
+        help="Maximum number of new PPO iterations to run in this invocation.",
+    )
     parser.add_argument("--episodes-per-iter", type=int, default=24)
     parser.add_argument("--eval-interval", type=int, default=10)
     parser.add_argument("--bc-seeds", type=int, default=35, help="Training seeds per scenario for BC.")
@@ -462,6 +608,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--resume-from", type=Path, default=None, help="Path to trainer_state_last.pt.")
+    parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Start fresh even if trainer_state_last.pt already exists in --out.",
+    )
 
     # Real-LLM controls
     parser.add_argument("--real-llm", action="store_true", help="Use real NVIDIA + vLLM inference.")
@@ -490,6 +641,13 @@ def main() -> int:
     import torch
 
     validate_max_fallback_rate(args.max_fallback_rate)
+
+    if args.iterations < 1:
+        raise ValueError(f"--iterations must be >= 1, got {args.iterations}")
+    if args.iterations_per_run is not None and args.iterations_per_run < 1:
+        raise ValueError(f"--iterations-per-run must be >= 1, got {args.iterations_per_run}")
+    if args.fresh and args.resume_from is not None:
+        raise ValueError("Cannot specify both --fresh and --resume-from.")
 
     if args.val_seeds_count < 1 or args.val_seeds_count > len(VAL_SEEDS):
         raise ValueError(f"--val-seeds-count must be in [1, {len(VAL_SEEDS)}], got {args.val_seeds_count}")
@@ -548,11 +706,38 @@ def main() -> int:
     best_val_summary: dict[str, Any] = {}
     last_completed_iter = 0
 
-    resuming = args.resume_from is not None
-    if resuming and not args.resume_from.exists():
-        raise FileNotFoundError(f"Resume checkpoint not found: {args.resume_from}")
-
     active_scenarios = tuple(dict.fromkeys(getattr(args, "scenarios", list(SCENARIOS))))
+    current_sig = _build_run_config_signature(
+        args=args,
+        active_scenarios=active_scenarios,
+        val_seeds=val_seeds,
+        hp=hp,
+        th_hash=th_hash,
+        real_llm_config=real_llm_config,
+    )
+
+    resume_path: Path | None = None
+    if args.resume_from is not None:
+        if not args.resume_from.exists():
+            raise FileNotFoundError(f"Resume checkpoint not found: {args.resume_from}")
+        resume_path = args.resume_from
+        print(f"[RESUME] Using explicit checkpoint {resume_path}.")
+    elif not args.fresh and args.stage in ("ppo", "all") and trainer_state_path.exists():
+        resume_path = trainer_state_path
+        print(f"[AUTO-RESUME] Detected existing checkpoint at {resume_path}; resuming automatically.")
+
+    resuming = resume_path is not None
+    loaded_state: dict[str, Any] | None = None
+    if resuming:
+        loaded_state = torch.load(resume_path, map_location="cpu", weights_only=False)
+        _verify_resume_compatibility(loaded_state, current_sig)
+        last_completed_iter = int(loaded_state["iteration"])
+        if last_completed_iter >= args.iterations:
+            print(
+                f"TRAINING COMPLETE: checkpoint at {resume_path} already completed "
+                f"{last_completed_iter}/{args.iterations} iterations."
+            )
+            return 0
 
     try:
         if not resuming and args.stage in ("collect_bc", "all"):
@@ -574,7 +759,7 @@ def main() -> int:
             if args.real_llm:
                 for v in dataset.get("llm_verifications", []):
                     episode_logs.append({"stage": "collect_bc", "iteration": 0, **v})
-            np.savez_compressed(
+            _atomic_save_npz(
                 bc_data_path,
                 obs=dataset["obs"],
                 rule_actions=dataset["rule_actions"],
@@ -673,16 +858,9 @@ def main() -> int:
             ]
 
             if resuming:
-                state = torch.load(args.resume_from, map_location="cpu", weights_only=False)
-                if bool(state.get("real_llm", False)) != bool(args.real_llm):
-                    raise ValueError(
-                        f"Resume mode mismatch: checkpoint real_llm={state.get('real_llm')}, CLI real_llm={args.real_llm}"
-                    )
-                model, norm, _ = load_checkpoint(
-                    bc_ckpt_path if bc_ckpt_path.exists() else final_ckpt_path,
-                    allow_unpromoted=True,
-                    expected_thresholds_hash=th_hash,
-                )
+                assert loaded_state is not None
+                state = loaded_state
+                model = build_actor_critic(obs_dim=OBS_DIM, hidden_dim=hp.hidden_dim, action_dim=2)
                 model.load_state_dict(state["model_state_dict"])
                 ref_model = copy.deepcopy(model)
                 ref_model.load_state_dict(state["ref_model_state_dict"])
@@ -709,11 +887,14 @@ def main() -> int:
                 cached_rule_val = state["cached_rule_val"]
                 log_rows = list(state["log_rows"])
                 episode_logs = list(state.get("episode_logs", []))
-                llm_counters = dict(state.get("llm_counters", _empty_llm_counters()))
+                llm_counters = copy.deepcopy(state.get("llm_counters", _empty_llm_counters()))
                 ppo_train_seeds_used = list(state.get("ppo_train_seeds_used", []))
-                start_iter = int(state["iteration"]) + 1
                 last_completed_iter = int(state["iteration"])
-                print(f"[RESUME] Loaded trainer state from {args.resume_from} at iteration {last_completed_iter}; resuming from iteration {start_iter}.")
+                start_iter = last_completed_iter + 1
+                print(
+                    f"[RESUME] Loaded trainer state from {resume_path} at iteration {last_completed_iter}/{args.iterations} "
+                    f"(attempt={attempt}); resuming from iteration {start_iter}."
+                )
             else:
                 model, norm, _ = load_checkpoint(
                     bc_ckpt_path, allow_unpromoted=True, expected_thresholds_hash=th_hash
@@ -776,7 +957,13 @@ def main() -> int:
                         f"cloud={init_val['mean_ppo_cloud_calls']:.2f}, sw={init_val['mean_ppo_switches']:.2f}"
                     )
 
-                for it in range(start_iter, args.iterations + 1):
+                if args.iterations_per_run is not None:
+                    end_iter = min(args.iterations, last_completed_iter + int(args.iterations_per_run))
+                else:
+                    end_iter = args.iterations
+                print(f"[PPO] Running iterations {start_iter}..{end_iter} (total target={args.iterations}).")
+
+                for it in range(start_iter, end_iter + 1):
                     frac = 1.0 - float(it - 1) / float(max(1, args.iterations))
                     cur_lr = hp.lr * frac
                     for pg in optimizer.param_groups:
@@ -973,9 +1160,12 @@ def main() -> int:
 
                     trainer_state = {
                         "iteration": it,
+                        "total_iterations": int(args.iterations),
                         "attempt": attempt,
                         "seed": int(args.seed),
                         "real_llm": bool(args.real_llm),
+                        "thresholds_hash": th_hash,
+                        "run_config_signature": current_sig,
                         "model_state_dict": model.state_dict(),
                         "ref_model_state_dict": ref_model.state_dict(),
                         "optimizer_state_dict": optimizer.state_dict(),
@@ -994,7 +1184,7 @@ def main() -> int:
                         "llm_counters": llm_counters,
                         "ppo_train_seeds_used": ppo_train_seeds_used,
                     }
-                    torch.save(trainer_state, trainer_state_path)
+                    _atomic_save_trainer_state(trainer_state_path, trainer_state)
 
                     _write_manifest(
                         out_dir=out_dir,

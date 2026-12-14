@@ -249,7 +249,7 @@ def test_5_8_9_10_train_seed_isolation_resume_and_manifest(monkeypatch, tmp_path
          patch.object(CloudLLMClient, "_api_call", side_effect=_fake_cloud_api), \
          patch.object(DeviceLLMClient, "_vllm_call", side_effect=_fake_vllm_call, autospec=True), \
          patch.object(train_cli, "ROOT", tmp_path):
-        # Seed 42: run 1 iteration in default checkpoints/ppo_real/seed_42
+        # Seed 42: run iteration 1 of 2-iter target in default checkpoints/ppo_real/seed_42
         argv1 = [
             "train_ppo_acds.py",
             "--real-llm",
@@ -257,7 +257,8 @@ def test_5_8_9_10_train_seed_isolation_resume_and_manifest(monkeypatch, tmp_path
             "--workers", "1",
             "--bc-seeds", "1",
             "--val-seeds-count", "1",
-            "--iterations", "1",
+            "--iterations", "2",
+            "--iterations-per-run", "1",
             "--episodes-per-iter", "3",
             "--eval-interval", "1",
             "--max-steps", "6",
@@ -297,8 +298,10 @@ def test_5_8_9_10_train_seed_isolation_resume_and_manifest(monkeypatch, tmp_path
             "--real-llm",
             "--seed", "42",
             "--workers", "1",
+            "--bc-seeds", "1",
             "--val-seeds-count", "1",
             "--iterations", "2",
+            "--iterations-per-run", "1",
             "--episodes-per-iter", "3",
             "--eval-interval", "1",
             "--max-steps", "6",

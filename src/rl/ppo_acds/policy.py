@@ -166,7 +166,8 @@ def save_checkpoint(
     norm: RunningNorm,
     metadata: dict[str, Any],
 ) -> tuple[Path, Path]:
-    """Save `.pt` weights and `.meta.json` sidecar atomically."""
+    """Save `.pt` weights and `.meta.json` sidecar atomically after verifying loadability."""
+    import os
     import torch
 
     pt = Path(pt_path)
@@ -186,8 +187,25 @@ def save_checkpoint(
         "obs_dim": OBS_DIM,
         "hidden_dim": int(full_meta.get("hidden_dim", 64)),
     }
-    torch.save(payload, pt)
-    meta_p.write_text(json.dumps(full_meta, indent=2), encoding="utf-8")
+
+    tmp_pt = pt.with_name(f".{pt.name}.tmp.{os.getpid()}")
+    tmp_meta = meta_p.with_name(f".{meta_p.name}.tmp.{os.getpid()}")
+    try:
+        torch.save(payload, tmp_pt)
+        verified = torch.load(tmp_pt, map_location="cpu", weights_only=False)
+        if not isinstance(verified, dict) or "model_state_dict" not in verified:
+            raise RuntimeError(f"Saved checkpoint payload verification failed: {tmp_pt}")
+        meta_json = json.dumps(full_meta, indent=2)
+        tmp_meta.write_text(meta_json, encoding="utf-8")
+        json.loads(tmp_meta.read_text(encoding="utf-8"))
+
+        os.replace(tmp_pt, pt)
+        os.replace(tmp_meta, meta_p)
+    except Exception:
+        for p in (tmp_pt, tmp_meta):
+            if p.exists():
+                p.unlink(missing_ok=True)
+        raise
     return pt, meta_p
 
 
