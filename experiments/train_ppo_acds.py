@@ -317,6 +317,8 @@ def _write_manifest(
     episode_logs: list[dict[str, Any]],
     llm_counters: dict[str, Any],
     last_iteration: int,
+    attempt: int = 1,
+    scheduler_state: dict[str, Any] | None = None,
     failure_info: str | None = None,
 ) -> Path:
     max_fb_rate = float(getattr(args, "max_fallback_rate", 0.0))
@@ -374,6 +376,7 @@ def _write_manifest(
             "gamma": hp.gamma,
         },
         "ppo_settings": {
+            "training_attempt": int(attempt),
             "iterations": int(args.iterations),
             "iterations_per_run": int(args.iterations_per_run) if getattr(args, "iterations_per_run", None) is not None else None,
             "episodes_per_iter": int(args.episodes_per_iter),
@@ -381,6 +384,7 @@ def _write_manifest(
             "max_steps": int(args.max_steps),
             "workers": int(args.workers),
             "last_completed_iteration": int(last_iteration),
+            "scheduler_state": dict(scheduler_state) if scheduler_state is not None else None,
         },
         "seeds": {
             "bc_train_seeds": [int(s) for s in bc_train_seeds],
@@ -484,6 +488,7 @@ def _atomic_save_trainer_state(trainer_state_path: Path, trainer_state: dict[str
         "best_norm_state",
         "log_rows",
         "run_config_signature",
+        "scheduler_state",
     )
     tmp_path = trainer_state_path.with_name(f".{trainer_state_path.name}.tmp.{os.getpid()}")
     try:
@@ -550,7 +555,113 @@ def _build_run_config_signature(
     return sig
 
 
-def _verify_resume_compatibility(saved_state: dict[str, Any], current_sig: dict[str, Any]) -> None:
+def _init_scheduler_state(hp: PPOHyperparams, target_iterations: int) -> dict[str, Any]:
+    return {
+        "anchor_iter": 0,
+        "target_iterations": int(target_iterations),
+        "start_lr": float(hp.lr),
+        "end_lr": 0.0,
+        "start_entropy": float(hp.entropy_coef_start),
+        "end_entropy": float(hp.entropy_coef_end),
+        "last_lr": float(hp.lr),
+        "last_entropy": float(hp.entropy_coef_start),
+    }
+
+
+def _compute_schedule_values(sched: dict[str, Any], it: int) -> tuple[float, float]:
+    anchor = int(sched["anchor_iter"])
+    target = int(sched["target_iterations"])
+    if anchor <= 0:
+        frac = max(0.0, 1.0 - float(it - 1) / float(max(1, target)))
+    else:
+        span = max(1, target - anchor)
+        frac = max(0.0, 1.0 - float(it - anchor) / float(span))
+    cur_lr = float(sched["end_lr"]) + (float(sched["start_lr"]) - float(sched["end_lr"])) * frac
+    cur_ent = float(sched["end_entropy"]) + (float(sched["start_entropy"]) - float(sched["end_entropy"])) * frac
+    return cur_lr, cur_ent
+
+
+def _resolve_scheduler_on_resume(
+    state: dict[str, Any],
+    optimizer: Any,
+    hp: PPOHyperparams,
+    *,
+    saved_target: int,
+    new_target: int,
+    last_completed_iter: int,
+) -> tuple[dict[str, Any], bool]:
+    sched = state.get("scheduler_state")
+    if not isinstance(sched, dict):
+        # Recover continuous values for checkpoints created before scheduler_state existed
+        rows = state.get("log_rows") or []
+        if rows and isinstance(rows[-1], dict) and "lr" in rows[-1]:
+            last_lr = float(rows[-1]["lr"])
+        else:
+            last_lr = float(optimizer.param_groups[0]["lr"])
+        old_frac = max(0.0, 1.0 - float(last_completed_iter - 1) / float(max(1, saved_target)))
+        last_ent = float(hp.entropy_coef_end + (hp.entropy_coef_start - hp.entropy_coef_end) * old_frac)
+        sched = {
+            "anchor_iter": 0,
+            "target_iterations": int(saved_target),
+            "start_lr": float(hp.lr),
+            "end_lr": 0.0,
+            "start_entropy": float(hp.entropy_coef_start),
+            "end_entropy": float(hp.entropy_coef_end),
+            "last_lr": last_lr,
+            "last_entropy": last_ent,
+        }
+    else:
+        sched = dict(sched)
+
+    prev_target = int(sched["target_iterations"])
+    if int(new_target) == prev_target:
+        return sched, False
+
+    if int(new_target) < prev_target or int(new_target) < int(last_completed_iter):
+        raise ValueError(
+            f"Cannot shrink total_iterations from {prev_target} (completed={last_completed_iter}) to {new_target}."
+        )
+
+    # Monotonic extension (e.g. 2 -> 40): rebase smoothly from the last saved LR and entropy
+    # so the first resumed iteration never jumps upward.
+    rebased = {
+        "anchor_iter": int(last_completed_iter),
+        "target_iterations": int(new_target),
+        "start_lr": float(sched["last_lr"]),
+        "end_lr": 0.0,
+        "start_entropy": float(sched["last_entropy"]),
+        "end_entropy": float(hp.entropy_coef_end),
+        "last_lr": float(sched["last_lr"]),
+        "last_entropy": float(sched["last_entropy"]),
+    }
+    return rebased, True
+
+
+def _verify_resume_compatibility(
+    saved_state: dict[str, Any],
+    current_sig: dict[str, Any],
+    *,
+    out_dir: Path | None = None,
+) -> int:
+    """Validate resume config compatibility, allowing monotonic total_iterations extension.
+
+    Returns the previously recorded `total_iterations` target.
+    """
+    required_state_keys = (
+        "iteration",
+        "attempt",
+        "model_state_dict",
+        "ref_model_state_dict",
+        "optimizer_state_dict",
+        "norm_state",
+        "ref_norm_state",
+        "sample_rng_state",
+        "update_rng_state",
+    )
+    missing_state_keys = [k for k in required_state_keys if k not in saved_state]
+    if missing_state_keys:
+        raise RuntimeError(f"Invalid/corrupted checkpoint: missing required keys {missing_state_keys}")
+
     if int(saved_state.get("seed", current_sig["seed"])) != current_sig["seed"]:
         raise ValueError(
             f"Resume seed mismatch: checkpoint seed={saved_state.get('seed')}, CLI seed={current_sig['seed']}"
@@ -559,20 +670,75 @@ def _verify_resume_compatibility(saved_state: dict[str, Any], current_sig: dict[
         raise ValueError(
             f"Resume mode mismatch: checkpoint real_llm={saved_state.get('real_llm')}, CLI real_llm={current_sig['real_llm']}"
         )
-    saved_sig = saved_state.get("run_config_signature")
-    if saved_sig is None:
-        return
-    mismatches: list[str] = []
-    for key, cur_val in current_sig.items():
-        if key not in saved_sig:
-            mismatches.append(f"{key}: saved=<missing>, current={cur_val!r}")
-        elif saved_sig[key] != cur_val:
-            mismatches.append(f"{key}: saved={saved_sig[key]!r}, current={cur_val!r}")
-    if mismatches:
+
+    last_completed_iter = int(saved_state["iteration"])
+    cur_target = int(current_sig["total_iterations"])
+    if cur_target < last_completed_iter:
         raise ValueError(
-            "Resume configuration mismatch (pass matching parameters or --fresh to start over): "
-            + "; ".join(mismatches)
+            f"Resume configuration mismatch: total_iterations={cur_target} is below last completed iteration {last_completed_iter}"
         )
+
+    saved_sig = saved_state.get("run_config_signature")
+    if saved_sig is not None:
+        saved_target = int(saved_sig.get("total_iterations", last_completed_iter))
+        mismatches: list[str] = []
+        for key, cur_val in current_sig.items():
+            if key == "total_iterations":
+                if cur_target < saved_target:
+                    mismatches.append(
+                        f"total_iterations: saved={saved_target!r}, current={cur_target!r} (decreasing target not allowed)"
+                    )
+                continue
+            if key not in saved_sig:
+                mismatches.append(f"{key}: saved=<missing>, current={cur_val!r}")
+            elif saved_sig[key] != cur_val:
+                mismatches.append(f"{key}: saved={saved_sig[key]!r}, current={cur_val!r}")
+        if mismatches:
+            raise ValueError(
+                "Resume configuration mismatch (pass matching parameters or --fresh to start over): "
+                + "; ".join(mismatches)
+            )
+        return saved_target
+
+    # Fallback validation for older checkpoints written before run_config_signature existed
+    saved_target = int(saved_state.get("total_iterations", last_completed_iter))
+    if out_dir is not None:
+        manifest_p = out_dir / "real_run_manifest.json"
+        meta_p = out_dir / "acds_policy.meta.json"
+        mismatches = []
+        if manifest_p.exists():
+            man = json.loads(manifest_p.read_text(encoding="utf-8"))
+            bc_s = man.get("bc_settings", {})
+            ppo_s = man.get("ppo_settings", {})
+            saved_target = int(ppo_s.get("iterations", saved_target))
+            if cur_target < saved_target:
+                mismatches.append(f"total_iterations: saved={saved_target}, current={cur_target}")
+            if int(bc_s.get("bc_seeds_per_scenario", current_sig["bc_seeds"])) != current_sig["bc_seeds"]:
+                mismatches.append(f"bc_seeds: saved={bc_s.get('bc_seeds_per_scenario')}, current={current_sig['bc_seeds']}")
+            if list(man.get("seeds", {}).get("val_seeds", current_sig["val_seeds"])) != current_sig["val_seeds"]:
+                mismatches.append(f"val_seeds: saved={man.get('seeds', {}).get('val_seeds')}, current={current_sig['val_seeds']}")
+            for k in ("episodes_per_iter", "eval_interval", "max_steps"):
+                if k in ppo_s and int(ppo_s[k]) != int(current_sig[k]):
+                    mismatches.append(f"{k}: saved={ppo_s[k]}, current={current_sig[k]}")
+            if man.get("hyperparameters") and man["hyperparameters"] != current_sig["hyperparameters"]:
+                mismatches.append(f"hyperparameters: saved={man['hyperparameters']!r}, current={current_sig['hyperparameters']!r}")
+        elif meta_p.exists():
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            saved_target = int(meta.get("total_iterations", saved_target))
+            if cur_target < saved_target:
+                mismatches.append(f"total_iterations: saved={saved_target}, current={cur_target}")
+            if meta.get("thresholds_hash") and meta["thresholds_hash"] != current_sig["thresholds_hash"]:
+                mismatches.append(f"thresholds_hash: saved={meta['thresholds_hash']}, current={current_sig['thresholds_hash']}")
+            if meta.get("val_seeds") and list(meta["val_seeds"]) != current_sig["val_seeds"]:
+                mismatches.append(f"val_seeds: saved={meta['val_seeds']}, current={current_sig['val_seeds']}")
+            if meta.get("episodes_per_iter") and int(meta["episodes_per_iter"]) != current_sig["episodes_per_iter"]:
+                mismatches.append(f"episodes_per_iter: saved={meta['episodes_per_iter']}, current={current_sig['episodes_per_iter']}")
+        if mismatches:
+            raise ValueError(
+                "Resume configuration mismatch (pass matching parameters or --fresh to start over): "
+                + "; ".join(mismatches)
+            )
+    return saved_target
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -705,6 +871,8 @@ def main() -> int:
     best_iter = 0
     best_val_summary: dict[str, Any] = {}
     last_completed_iter = 0
+    attempt = 1
+    scheduler_state: dict[str, Any] | None = None
 
     active_scenarios = tuple(dict.fromkeys(getattr(args, "scenarios", list(SCENARIOS))))
     current_sig = _build_run_config_signature(
@@ -721,16 +889,32 @@ def main() -> int:
         if not args.resume_from.exists():
             raise FileNotFoundError(f"Resume checkpoint not found: {args.resume_from}")
         resume_path = args.resume_from
-        print(f"[RESUME] Using explicit checkpoint {resume_path}.")
-    elif not args.fresh and args.stage in ("ppo", "all") and trainer_state_path.exists():
-        resume_path = trainer_state_path
-        print(f"[AUTO-RESUME] Detected existing checkpoint at {resume_path}; resuming automatically.")
+    elif not args.fresh and args.stage in ("ppo", "all"):
+        if trainer_state_path.exists():
+            resume_path = trainer_state_path
+        elif any(p.exists() for p in (final_ckpt_path, last_ckpt_path, log_csv_path)):
+            raise FileNotFoundError(
+                f"Existing training outputs found in {out_dir} without {trainer_state_path}. "
+                "Refusing to silently start fresh; restore trainer_state_last.pt or pass --fresh."
+            )
 
     resuming = resume_path is not None
     loaded_state: dict[str, Any] | None = None
+    saved_target_iterations = int(args.iterations)
     if resuming:
-        loaded_state = torch.load(resume_path, map_location="cpu", weights_only=False)
-        _verify_resume_compatibility(loaded_state, current_sig)
+        assert resume_path is not None
+        try:
+            loaded_state = torch.load(resume_path, map_location="cpu", weights_only=False)
+            if not isinstance(loaded_state, dict):
+                raise RuntimeError("Loaded checkpoint payload is not a dict")
+        except Exception as exc:
+            raise RuntimeError(
+                f"Existing checkpoint at {resume_path} is invalid or unreadable ({type(exc).__name__}: {exc}). "
+                "Refusing to silently start fresh unless --fresh is explicitly supplied."
+            ) from exc
+        saved_target_iterations = _verify_resume_compatibility(
+            loaded_state, current_sig, out_dir=resume_path.parent
+        )
         last_completed_iter = int(loaded_state["iteration"])
         if last_completed_iter >= args.iterations:
             print(
@@ -887,14 +1071,39 @@ def main() -> int:
                 cached_rule_val = state["cached_rule_val"]
                 log_rows = list(state["log_rows"])
                 episode_logs = list(state.get("episode_logs", []))
+                if not episode_logs and (out_dir / "real_run_manifest.json").exists():
+                    try:
+                        prev_man = json.loads((out_dir / "real_run_manifest.json").read_text(encoding="utf-8"))
+                        episode_logs = list(prev_man.get("episode_logs", []))
+                    except Exception:
+                        pass
                 llm_counters = copy.deepcopy(state.get("llm_counters", _empty_llm_counters()))
                 ppo_train_seeds_used = list(state.get("ppo_train_seeds_used", []))
                 last_completed_iter = int(state["iteration"])
                 start_iter = last_completed_iter + 1
-                print(
-                    f"[RESUME] Loaded trainer state from {resume_path} at iteration {last_completed_iter}/{args.iterations} "
-                    f"(attempt={attempt}); resuming from iteration {start_iter}."
+
+                scheduler_state, rebased = _resolve_scheduler_on_resume(
+                    state,
+                    optimizer,
+                    hp,
+                    saved_target=saved_target_iterations,
+                    new_target=int(args.iterations),
+                    last_completed_iter=last_completed_iter,
                 )
+
+                print("[RESUME] Existing checkpoint detected")
+                print(f"[RESUME] Previous completed iteration: {last_completed_iter}")
+                print(f"[RESUME] New total training target: {args.iterations}")
+                print(f"[RESUME] Next iteration: {start_iter}")
+                print("[RESUME] Previous BC training will be skipped")
+                print("[RESUME] Optimizer and RNG states restored")
+                print("[RESUME] Previous training logs preserved")
+                if rebased:
+                    print(
+                        f"[RESUME] Schedule rebased without jump: anchor={scheduler_state['anchor_iter']}, "
+                        f"start_lr={scheduler_state['start_lr']:.7g}, start_entropy={scheduler_state['start_entropy']:.7g} "
+                        f"-> target={args.iterations}"
+                    )
             else:
                 model, norm, _ = load_checkpoint(
                     bc_ckpt_path, allow_unpromoted=True, expected_thresholds_hash=th_hash
@@ -912,6 +1121,7 @@ def main() -> int:
                 update_rng = np.random.Generator(np.random.PCG64(args.seed + attempt * 2000))
                 cached_rule_val = None
                 start_iter = 1
+                scheduler_state = _init_scheduler_state(hp, int(args.iterations))
 
             pool = create_worker_pool(args.workers)
             try:
@@ -964,11 +1174,11 @@ def main() -> int:
                 print(f"[PPO] Running iterations {start_iter}..{end_iter} (total target={args.iterations}).")
 
                 for it in range(start_iter, end_iter + 1):
-                    frac = 1.0 - float(it - 1) / float(max(1, args.iterations))
-                    cur_lr = hp.lr * frac
+                    cur_lr, cur_ent = _compute_schedule_values(scheduler_state, it)
                     for pg in optimizer.param_groups:
                         pg["lr"] = cur_lr
-                    cur_ent = hp.entropy_coef_end + (hp.entropy_coef_start - hp.entropy_coef_end) * frac
+                    scheduler_state["last_lr"] = float(cur_lr)
+                    scheduler_state["last_entropy"] = float(cur_ent)
 
                     ep_seeds = sample_rng.choice(TRAIN_SEEDS, size=args.episodes_per_iter, replace=True)
                     assert_valid_train_val_seeds(ep_seeds, label=f"ppo_iter_{it}")
@@ -1166,6 +1376,7 @@ def main() -> int:
                         "real_llm": bool(args.real_llm),
                         "thresholds_hash": th_hash,
                         "run_config_signature": current_sig,
+                        "scheduler_state": dict(scheduler_state),
                         "model_state_dict": model.state_dict(),
                         "ref_model_state_dict": ref_model.state_dict(),
                         "optimizer_state_dict": optimizer.state_dict(),
@@ -1200,6 +1411,8 @@ def main() -> int:
                         episode_logs=episode_logs,
                         llm_counters=llm_counters,
                         last_iteration=last_completed_iter,
+                        attempt=attempt,
+                        scheduler_state=scheduler_state,
                     )
             finally:
                 if pool is not None:
@@ -1222,6 +1435,8 @@ def main() -> int:
             episode_logs=episode_logs,
             llm_counters=llm_counters,
             last_iteration=last_completed_iter,
+            attempt=attempt,
+            scheduler_state=scheduler_state,
         )
         if args.real_llm:
             status = _compute_real_status(
@@ -1249,6 +1464,8 @@ def main() -> int:
             episode_logs=episode_logs,
             llm_counters=llm_counters,
             last_iteration=last_completed_iter,
+            attempt=attempt,
+            scheduler_state=scheduler_state,
             failure_info=f"{type(exc).__name__}: {exc}",
         )
         raise

@@ -117,7 +117,7 @@ def test_auto_resume_fresh_flag_and_config_compatibility(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", _base_mock_argv(out_dir, iterations=4, per_run=1, max_steps=10))
     assert train_cli.main() == 0
 
-    # Changing seed, scenarios, lr, bc-seeds, episodes-per-iter, or total iterations must fail strictly
+    # Changing seed, scenarios, lr, bc-seeds, episodes-per-iter, or shrinking total_iterations must fail strictly
     for bad_flag in (
         ["--seed", "99"],
         ["--scenarios", "inspection"],
@@ -125,7 +125,7 @@ def test_auto_resume_fresh_flag_and_config_compatibility(monkeypatch, tmp_path):
         ["--val-seeds-count", "2"],
         ["--episodes-per-iter", "6"],
         ["--max-steps", "20"],
-        ["--iterations", "6"],
+        ["--iterations", "1"],
         ["--lr", "0.0001"],
         ["--kl-ref-coef", "0.2"],
     ):
@@ -254,3 +254,241 @@ def test_atomic_save_preserves_previous_valid_checkpoint_on_failure(tmp_path):
     preserved = torch.load(st_path, map_location="cpu", weights_only=False)
     assert preserved["iteration"] == 2
     assert not any(tmp_path.glob(".*.tmp.*"))
+
+
+def test_checkpoint_extension_2_to_40_schedule_continuity_and_notebook(monkeypatch, tmp_path, capsys):
+    """Test §10 items 1-17: extend 2-iter checkpoint -> 40 with 2-iter sessions, no LR/ent jump, state & logs preserved."""
+    torch = pytest.importorskip("torch")
+    from experiments import train_ppo_acds as train_cli
+
+    smoke_dir = tmp_path / "checkpoints" / "ppo_real_smoke" / "seed_42"
+
+    # 1. Create initial checkpoint at iteration 2 with total target 2 (attempt=2 by doing fresh attempt 1 then --fresh attempt 2)
+    init_argv = [
+        "train_ppo_acds.py",
+        "--seed", "42",
+        "--workers", "1",
+        "--bc-seeds", "1",
+        "--val-seeds-count", "2",
+        "--iterations", "2",
+        "--episodes-per-iter", "3",
+        "--eval-interval", "1",
+        "--max-steps", "12",
+        "--scenarios", "logistics",
+        "--out", str(smoke_dir),
+    ]
+    monkeypatch.setattr(sys, "argv", list(init_argv))
+    assert train_cli.main() == 0
+    monkeypatch.setattr(sys, "argv", list(init_argv) + ["--fresh"])
+    assert train_cli.main() == 0
+
+    st2 = torch.load(smoke_dir / "trainer_state_last.pt", map_location="cpu", weights_only=False)
+    assert st2["iteration"] == 2
+    assert st2["attempt"] == 2
+    assert st2["run_config_signature"]["total_iterations"] == 2
+
+    bc_npz_bytes = (smoke_dir / "bc_dataset.npz").read_bytes()
+    bc_pt_bytes = (smoke_dir / "bc_policy.pt").read_bytes()
+    bc_meta_bytes = (smoke_dir / "bc_policy.meta.json").read_bytes()
+    with open(smoke_dir / "train_log.csv", encoding="utf-8") as f:
+        csv_rows_1_2 = list(csv.DictReader(f))
+    assert [int(r["iteration"]) for r in csv_rows_1_2] == [1, 2]
+    lr_iter2 = float(csv_rows_1_2[-1]["lr"])
+    assert lr_iter2 == pytest.approx(0.00015, abs=1e-7)
+    ent_iter2 = float(st2["scheduler_state"]["last_entropy"])
+    assert ent_iter2 == pytest.approx(0.005, abs=1e-7)
+
+    prev_opt_state = st2["optimizer_state_dict"]
+    prev_sample_rng = st2["sample_rng_state"]
+    prev_update_rng = st2["update_rng_state"]
+    prev_seeds_len = len(st2["ppo_train_seeds_used"])
+    prev_ep_logs_len = len(st2["episode_logs"])
+    prev_episodes_cnt = int(st2["llm_counters"]["episodes"])
+
+    # Also keep a copy of st2 + artifacts to test iterations_per_run=4 schedule invariance below
+    alt_dir = tmp_path / "alt_per_run"
+    alt_dir.mkdir(parents=True, exist_ok=True)
+    for item in smoke_dir.iterdir():
+        if item.is_file():
+            (alt_dir / item.name).write_bytes(item.read_bytes())
+
+    # 2-13. Extend 2 -> 40 with session budget 2 (iterations 3..4)
+    extend_argv = [
+        "train_ppo_acds.py",
+        "--seed", "42",
+        "--workers", "1",
+        "--bc-seeds", "1",
+        "--val-seeds-count", "2",
+        "--iterations", "40",
+        "--iterations-per-run", "2",
+        "--episodes-per-iter", "3",
+        "--eval-interval", "1",
+        "--max-steps", "12",
+        "--scenarios", "logistics",
+        "--out", str(smoke_dir),
+    ]
+    ent_seen_ext: list[tuple[int, float]] = []
+    orig_update = train_cli.ppo_update
+
+    def _spy_ppo_update(**kwargs):
+        ent_seen_ext.append((int(kwargs["hp"].hidden_dim), float(kwargs["entropy_coef"])))
+        return orig_update(**kwargs)
+
+    capsys.readouterr()
+    with patch.object(train_cli, "collect_bc_dataset", side_effect=AssertionError("BC collect repeated!")), \
+         patch.object(train_cli, "train_bc", side_effect=AssertionError("BC train repeated!")), \
+         patch.object(train_cli, "ppo_update", side_effect=_spy_ppo_update):
+        monkeypatch.setattr(sys, "argv", list(extend_argv))
+        assert train_cli.main() == 0
+
+    out_txt = capsys.readouterr().out
+    for expected_line in (
+        "[RESUME] Existing checkpoint detected",
+        "[RESUME] Previous completed iteration: 2",
+        "[RESUME] New total training target: 40",
+        "[RESUME] Next iteration: 3",
+        "[RESUME] Previous BC training will be skipped",
+        "[RESUME] Optimizer and RNG states restored",
+        "[RESUME] Previous training logs preserved",
+    ):
+        assert expected_line in out_txt
+
+    # Confirm BC untouched, attempt unchanged, iter completed = 4, optimizer & RNG progressed from restored states
+    assert (smoke_dir / "bc_dataset.npz").read_bytes() == bc_npz_bytes
+    assert (smoke_dir / "bc_policy.pt").read_bytes() == bc_pt_bytes
+    assert (smoke_dir / "bc_policy.meta.json").read_bytes() == bc_meta_bytes
+
+    st4 = torch.load(smoke_dir / "trainer_state_last.pt", map_location="cpu", weights_only=False)
+    assert st4["iteration"] == 4
+    assert st4["attempt"] == 2
+    assert st4["run_config_signature"]["total_iterations"] == 40
+    assert st4["sample_rng_state"] != prev_sample_rng
+    assert st4["update_rng_state"] != prev_update_rng
+    assert len(st4["ppo_train_seeds_used"]) == prev_seeds_len + 6
+    assert int(st4["llm_counters"]["episodes"]) >= prev_episodes_cnt
+    # If optimizer had prior param state, verify state keys preserved/progressed
+    assert len(st4["optimizer_state_dict"]["param_groups"]) == len(prev_opt_state["param_groups"])
+
+    man4 = json.loads((smoke_dir / "real_run_manifest.json").read_text(encoding="utf-8"))
+    assert man4["ppo_settings"]["iterations"] == 40
+    assert man4["ppo_settings"]["last_completed_iteration"] == 4
+    assert man4["ppo_settings"]["training_attempt"] == 2
+    assert len(man4["episode_logs"]) == prev_ep_logs_len
+
+    with open(smoke_dir / "train_log.csv", encoding="utf-8") as f:
+        csv_rows_1_4 = list(csv.DictReader(f))
+    assert [int(r["iteration"]) for r in csv_rows_1_4] == [1, 2, 3, 4]
+    assert csv_rows_1_4[:2] == csv_rows_1_2
+
+    lr_iter3 = float(csv_rows_1_4[2]["lr"])
+    lr_iter4 = float(csv_rows_1_4[3]["lr"])
+    assert lr_iter3 <= lr_iter2  # must NOT jump upward!
+    assert lr_iter4 < lr_iter3
+    assert ent_seen_ext[0][1] <= ent_iter2  # must NOT jump upward!
+    assert ent_seen_ext[1][1] < ent_seen_ext[0][1]
+
+    # 14. Next session continues seamlessly at iterations 5..6 without re-rebasing schedule
+    ent_seen_sess3: list[float] = []
+
+    def _spy_sess3(**kwargs):
+        ent_seen_sess3.append(float(kwargs["entropy_coef"]))
+        return orig_update(**kwargs)
+
+    with patch.object(train_cli, "collect_bc_dataset", side_effect=AssertionError("BC collect repeated!")), \
+         patch.object(train_cli, "train_bc", side_effect=AssertionError("BC train repeated!")), \
+         patch.object(train_cli, "ppo_update", side_effect=_spy_sess3):
+        monkeypatch.setattr(sys, "argv", list(extend_argv))
+        assert train_cli.main() == 0
+
+    st6 = torch.load(smoke_dir / "trainer_state_last.pt", map_location="cpu", weights_only=False)
+    assert st6["iteration"] == 6
+    assert st6["attempt"] == 2
+    assert st6["scheduler_state"]["anchor_iter"] == 2  # NOT rebased again!
+    with open(smoke_dir / "train_log.csv", encoding="utf-8") as f:
+        csv_rows_1_6 = list(csv.DictReader(f))
+    assert [int(r["iteration"]) for r in csv_rows_1_6] == [1, 2, 3, 4, 5, 6]
+    assert float(csv_rows_1_6[4]["lr"]) < lr_iter4
+    assert ent_seen_sess3[0] < ent_seen_ext[1][1]
+
+    # Compare schedule invariance: one 4-iter extension session (iterations 3..6) gives identical LR & entropy
+    alt_argv = list(extend_argv)
+    alt_argv[alt_argv.index("--iterations-per-run") + 1] = "4"
+    alt_argv[alt_argv.index("--out") + 1] = str(alt_dir)
+    monkeypatch.setattr(sys, "argv", alt_argv)
+    assert train_cli.main() == 0
+    with open(alt_dir / "train_log.csv", encoding="utf-8") as f:
+        alt_rows = list(csv.DictReader(f))
+    assert [r["lr"] for r in alt_rows] == [r["lr"] for r in csv_rows_1_6]
+
+    # Test legacy checkpoint compatibility (without run_config_signature & scheduler_state)
+    legacy_dir = tmp_path / "legacy_ckpt"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    for item in smoke_dir.iterdir():
+        if item.is_file():
+            (legacy_dir / item.name).write_bytes(item.read_bytes())
+    leg_st = torch.load(legacy_dir / "trainer_state_last.pt", map_location="cpu", weights_only=False)
+    leg_st.pop("run_config_signature", None)
+    leg_st.pop("scheduler_state", None)
+    # Pretend legacy checkpoint stopped at iter 2 with target 2
+    leg_st["iteration"] = 2
+    leg_st["total_iterations"] = 2
+    leg_st["log_rows"] = leg_st["log_rows"][:2]
+    torch.save(leg_st, legacy_dir / "trainer_state_last.pt")
+    leg_man = json.loads((legacy_dir / "real_run_manifest.json").read_text(encoding="utf-8"))
+    leg_man["ppo_settings"]["iterations"] = 2
+    (legacy_dir / "real_run_manifest.json").write_text(json.dumps(leg_man, indent=2), encoding="utf-8")
+    leg_argv = list(extend_argv)
+    leg_argv[leg_argv.index("--out") + 1] = str(legacy_dir)
+    monkeypatch.setattr(sys, "argv", leg_argv)
+    assert train_cli.main() == 0
+    leg_after = torch.load(legacy_dir / "trainer_state_last.pt", map_location="cpu", weights_only=False)
+    assert leg_after["iteration"] == 4
+    assert float(leg_after["log_rows"][2]["lr"]) <= lr_iter2
+
+    # 15. Checkpoint already at iteration 40 prints TRAINING COMPLETE and does not restart
+    st40 = dict(st6, iteration=40, total_iterations=40)
+    torch.save(st40, smoke_dir / "trainer_state_last.pt")
+    capsys.readouterr()
+    with patch.object(train_cli, "ppo_update", side_effect=AssertionError("Must not update at target 40")):
+        monkeypatch.setattr(sys, "argv", list(extend_argv))
+        assert train_cli.main() == 0
+    assert "TRAINING COMPLETE" in capsys.readouterr().out
+
+    # 16. Corrupted checkpoint or orphaned directory refuses to start fresh unless --fresh
+    corrupt_dir = tmp_path / "corrupt"
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    (corrupt_dir / "trainer_state_last.pt").write_bytes(b"corrupted bytes")
+    bad_argv = list(extend_argv)
+    bad_argv[bad_argv.index("--out") + 1] = str(corrupt_dir)
+    monkeypatch.setattr(sys, "argv", bad_argv)
+    with pytest.raises(RuntimeError, match="invalid or unreadable"):
+        train_cli.main()
+
+    orphan_dir = tmp_path / "orphan"
+    orphan_dir.mkdir(parents=True, exist_ok=True)
+    (orphan_dir / "train_log.csv").write_text("iteration\n1\n", encoding="utf-8")
+    bad_argv2 = list(extend_argv)
+    bad_argv2[bad_argv2.index("--out") + 1] = str(orphan_dir)
+    monkeypatch.setattr(sys, "argv", bad_argv2)
+    with pytest.raises(FileNotFoundError, match="Refusing to silently start fresh"):
+        train_cli.main()
+
+    # 17. Verify Colab notebook targets checkpoints/ppo_real_smoke/seed_42, auto-resumes, no GitHub auth/push
+    nb_path = Path(__file__).resolve().parent.parent / "notebooks" / "daca_hmas_ppo_acds.ipynb"
+    if nb_path.exists():
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        c29 = "".join(nb["cells"][29]["source"])
+        c33 = "".join(nb["cells"][33]["source"])
+        assert "checkpoints/ppo_real_smoke/seed_" in c29
+        assert '"--iterations", "40"' in c29
+        assert '"--iterations-per-run", "2"' in c29
+        assert '"--bc-seeds", "1"' in c29
+        assert '"--val-seeds-count", "2"' in c29
+        assert '"--episodes-per-iter", "3"' in c29
+        assert '"--eval-interval", "1"' in c29
+        assert '"--max-steps", "20"' in c29
+        assert "--kl-ref-coef" not in c29 and "--lr" not in c29
+        assert "git push" not in c29 and "git commit" not in c29
+        assert "ppo_real_smoke" in c33
+        assert "git push" not in c33 and "git commit" not in c33
+
