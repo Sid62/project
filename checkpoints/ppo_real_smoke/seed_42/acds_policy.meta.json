@@ -2,8 +2,8 @@
   "stage": "ppo",
   "real_llm": true,
   "training_attempt": 2,
-  "best_iteration": 0,
-  "total_iterations": 2,
+  "best_iteration": 4,
+  "total_iterations": 4,
   "episodes_per_iter": 3,
   "hidden_dim": 64,
   "hyperparameters": {
@@ -30,16 +30,16 @@
     5002
   ],
   "val_summary": {
-    "mean_ppo_success": 0.0,
+    "mean_ppo_success": 2.7783333333333338,
     "mean_rule_success": 5.416666666666667,
-    "mean_delta_pp": -5.416666666666667,
+    "mean_delta_pp": -2.638333333333333,
     "mean_ppo_cloud_calls": 2.8333333333333335,
     "mean_ppo_switches": 0.0,
     "by_scenario": {
       "logistics": {
-        "ppo_success": 0.0,
+        "ppo_success": 8.335,
         "rule_success": 0.0,
-        "delta_pp": 0.0,
+        "delta_pp": 8.335,
         "ppo_switches": 0.0,
         "rule_switches": 0.5,
         "ppo_cloud_calls": 3.5,
@@ -65,7 +65,7 @@
       }
     }
   },
-  "git_hash": "4ef1304",
+  "git_hash": "3040f4d",
   "promoted": false,
   "feature_version": 1,
   "obs_dim": 17,
