@@ -3,7 +3,7 @@
   "real_llm": true,
   "training_attempt": 2,
   "best_iteration": 4,
-  "total_iterations": 4,
+  "total_iterations": 10,
   "episodes_per_iter": 3,
   "hidden_dim": 64,
   "hyperparameters": {
@@ -65,7 +65,7 @@
       }
     }
   },
-  "git_hash": "3040f4d",
+  "git_hash": "1c93136",
   "promoted": false,
   "feature_version": 1,
   "obs_dim": 17,
