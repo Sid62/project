@@ -88,6 +88,8 @@ class DeviceLLMUsage:
     decompose_fallbacks: int = 0
     form_coalitions_requests: int = 0
     form_coalitions_fallbacks: int = 0
+    reallocate_requests: int = 0
+    reallocate_fallbacks: int = 0
     operation_counts: dict[str, int] = field(default_factory=dict)
     operation_fallbacks: dict[str, int] = field(default_factory=dict)
     structured_events: list[dict[str, Any]] = field(default_factory=list)
@@ -158,6 +160,8 @@ class DeviceLLMUsage:
         self.decompose_fallbacks = 0
         self.form_coalitions_requests = 0
         self.form_coalitions_fallbacks = 0
+        self.reallocate_requests = 0
+        self.reallocate_fallbacks = 0
         self.operation_counts = {}
         self.operation_fallbacks = {}
         self.structured_events = []
@@ -183,6 +187,8 @@ class DeviceLLMClient:
     _active_vllm_options: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _vllm_json_mode_supported: bool = field(default=True, init=False, repr=False)
     _last_vllm_finish_reason: str | None = field(default=None, init=False, repr=False)
+    _last_http_error_details: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _cached_served_model_id: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.node_state is None:
@@ -314,8 +320,10 @@ class DeviceLLMClient:
             start = time.perf_counter()
             is_measured = True
             self._last_vllm_finish_reason = None
+            self._last_http_error_details = None
             prev_opts = getattr(self, "_active_vllm_options", {})
             self._active_vllm_options = {
+                "operation": caller,
                 "json_mode": bool(json_mode),
                 "system_prompt": system_prompt,
                 "max_tokens": max_tokens_override,
@@ -334,9 +342,17 @@ class DeviceLLMClient:
             except Exception as e:
                 self.usage.failed_calls += 1
                 self.usage.provider_failures += 1
+                http_details = getattr(self, "_last_http_error_details", None)
+                http_status = http_details.get("http_status") if isinstance(http_details, dict) else None
+                resp_preview = (
+                    str(http_details.get("response_body", ""))
+                    if isinstance(http_details, dict) and http_details.get("response_body")
+                    else None
+                )
+                reason_suffix = f":HTTP_{http_status}" if http_status is not None else ""
                 report = FailureReport(
                     experiment_status="FAILED",
-                    failure_reason=f"DeviceLLM_{provider}_Error:{type(e).__name__}",
+                    failure_reason=f"DeviceLLM_{provider}_Error:{type(e).__name__}{reason_suffix}",
                     provider=provider,
                     model=model,
                     simulation_step=step,
@@ -344,6 +360,9 @@ class DeviceLLMClient:
                     exception_type=type(e).__name__,
                     domain=self.node_id,
                     operation=caller,
+                    response_preview=resp_preview,
+                    http_status=http_status,
+                    http_error_details=dict(http_details) if isinstance(http_details, dict) else None,
                 )
                 report.log()
                 report.persist()
@@ -466,14 +485,104 @@ class DeviceLLMClient:
         if use_response_format:
             payload["response_format"] = {"type": "json_object"}
 
+        endpoint = f"{base_url}/chat/completions"
+        operation = str(opts.get("operation") or "device_complete")
+        domain = self.node_id
+        simulation_step = int(getattr(self, "current_step", 0))
+        prompt_chars = len(prompt)
+        total_msg_chars = sum(len(str(m.get("content", ""))) for m in messages)
+        estimated_prompt_tokens = max(1, total_msg_chars // 4)
+
+        def _capture_http_error(http_client: Any, resp_obj: Any) -> dict[str, Any]:
+            raw_text = getattr(resp_obj, "text", None)
+            if not isinstance(raw_text, str):
+                content_bytes = getattr(resp_obj, "content", None)
+                if isinstance(content_bytes, (bytes, bytearray)):
+                    raw_text = content_bytes.decode("utf-8", errors="replace")
+                else:
+                    raw_text = ""
+            if not raw_text:
+                try:
+                    err_json = resp_obj.json()
+                    if isinstance(err_json, dict) and err_json:
+                        raw_text = json.dumps(err_json)
+                except Exception:
+                    pass
+            body_preview = self._sanitize_preview(raw_text, max_len=1000)
+
+            served_model = getattr(self, "_cached_served_model_id", None)
+            if not served_model:
+                served_model = model
+                try:
+                    if hasattr(http_client, "get"):
+                        models_resp = http_client.get(f"{base_url}/models")
+                        if getattr(models_resp, "status_code", None) == 200:
+                            m_data = models_resp.json()
+                            if isinstance(m_data, dict):
+                                entries = m_data.get("data", [])
+                                if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+                                    mid = entries[0].get("id")
+                                    if isinstance(mid, str) and mid.strip():
+                                        served_model = mid.strip()
+                                        self._cached_served_model_id = served_model
+                except Exception:
+                    pass
+
+            details = {
+                "http_status": int(resp_obj.status_code),
+                "response_body": body_preview,
+                "served_model_id": str(served_model),
+                "configured_model_id": str(model),
+                "endpoint": endpoint,
+                "prompt_chars": int(prompt_chars),
+                "total_message_chars": int(total_msg_chars),
+                "estimated_prompt_tokens": int(estimated_prompt_tokens),
+                "requested_max_tokens": int(max_tokens),
+                "operation": operation,
+                "domain": domain,
+                "simulation_step": simulation_step,
+            }
+            self._last_http_error_details = details
+            print(
+                f"[VLLM-HTTP-ERROR] status={details['http_status']} domain={domain} "
+                f"operation={operation} step={simulation_step} endpoint={endpoint} "
+                f"served_model={served_model} prompt_chars={prompt_chars} "
+                f"est_prompt_tokens={estimated_prompt_tokens} max_tokens={max_tokens} "
+                f"body={body_preview!r}"
+            )
+            return details
+
         with httpx.Client(timeout=520.0) as client:
-            resp = client.post(f"{base_url}/chat/completions", json=payload)
+            resp = client.post(endpoint, json=payload)
             if use_response_format and resp.status_code in (400, 422):
-                # Older or non-supporting OpenAI-compatible deployments reject response_format;
-                # disable it for this client instance and retry once without it.
-                self._vllm_json_mode_supported = False
-                payload.pop("response_format", None)
-                resp = client.post(f"{base_url}/chat/completions", json=payload)
+                err_txt = getattr(resp, "text", "")
+                err_low = err_txt.lower() if isinstance(err_txt, str) else ""
+                is_context_overflow = any(
+                    tok in err_low
+                    for tok in ("maximum context length", "max_model_len", "context length is", "too many tokens")
+                )
+                if not is_context_overflow:
+                    # Older or non-supporting OpenAI-compatible deployments reject response_format;
+                    # disable it for this client instance and retry once without it.
+                    self._vllm_json_mode_supported = False
+                    payload.pop("response_format", None)
+                    resp = client.post(endpoint, json=payload)
+            if int(getattr(resp, "status_code", 200)) >= 400:
+                details = _capture_http_error(client, resp)
+                try:
+                    resp.raise_for_status()
+                except Exception as exc:
+                    raise httpx.HTTPStatusError(
+                        (
+                            f"vLLM HTTP {details['http_status']} at {endpoint} "
+                            f"(domain={domain}, op={operation}, step={simulation_step}, "
+                            f"served_model={details['served_model_id']}, "
+                            f"prompt_chars={prompt_chars}, est_prompt_tokens={estimated_prompt_tokens}, "
+                            f"max_tokens={max_tokens}): {details['response_body']}"
+                        ),
+                        request=getattr(exc, "request", None),
+                        response=resp,
+                    ) from exc
             resp.raise_for_status()
             data = resp.json()
             choice = data["choices"][0]
@@ -810,6 +919,180 @@ class DeviceLLMClient:
             return None, "empty_validated_coalitions"
         return validated, None
 
+    @staticmethod
+    def _validate_reallocate_schema(
+        parsed: Any,
+        valid_agent_ids: set[str],
+        valid_subtask_ids: set[str],
+        *,
+        expected_coalition_ids: set[int] | None = None,
+        distance_matrix: list[list[float]] | None = None,
+        cqi_matrix: list[list[float]] | None = None,
+        agent_order: list[str] | None = None,
+        c1: float = 50.0,
+        gamma_min: float = 0.3,
+        require_subtasks: bool = True,
+        require_nonempty_subtasks_coverage: bool = False,
+    ) -> tuple[list[dict[str, Any]] | None, str | None]:
+        """Strictly validate post-switch reallocation JSON, IDs, consistency, and Gamma_k >= gamma_min."""
+        if not isinstance(parsed, dict):
+            return None, f"root_not_object:{type(parsed).__name__}"
+        if "coalitions" not in parsed:
+            return None, f"missing_required_key:coalitions(keys={sorted(map(str, parsed.keys()))[:6]})"
+        raw_list = parsed["coalitions"]
+        if not isinstance(raw_list, list):
+            return None, f"invalid_type:coalitions:{type(raw_list).__name__}"
+        if valid_agent_ids and not raw_list:
+            return None, "empty_coalitions"
+
+        psi_matrix: np.ndarray | None = None
+        order_map: dict[str, int] = {}
+        if distance_matrix and cqi_matrix and agent_order:
+            n = len(agent_order)
+            if (
+                len(distance_matrix) == n
+                and len(cqi_matrix) == n
+                and all(isinstance(row, (list, tuple)) and len(row) == n for row in distance_matrix)
+                and all(isinstance(row, (list, tuple)) and len(row) == n for row in cqi_matrix)
+            ):
+                from src.coalition.feasibility import build_psi_matrix, coalition_feasibility_score
+
+                d_arr = np.asarray(distance_matrix, dtype=float)
+                q_arr = np.asarray(cqi_matrix, dtype=float)
+                psi_matrix = build_psi_matrix(d_arr, q_arr, float(c1))
+                order_map = {aid: i for i, aid in enumerate(agent_order)}
+
+        validated: list[dict[str, Any]] = []
+        seen_cids: set[int] = set()
+        seen_agents_global: set[str] = set()
+        seen_subtasks_global: set[str] = set()
+        unknown_agents: list[str] = []
+        unknown_subtasks: list[str] = []
+
+        for idx, entry in enumerate(raw_list):
+            if not isinstance(entry, dict):
+                return None, f"coalition_entry_not_object:index={idx}:{type(entry).__name__}"
+            if "coalition_id" not in entry:
+                return None, f"missing_required_key:coalition_id(index={idx})"
+            cid = entry["coalition_id"]
+            if not isinstance(cid, int) or isinstance(cid, bool):
+                return None, f"invalid_type:coalition_id(index={idx}):{type(cid).__name__}"
+            if cid < 0:
+                return None, f"negative_coalition_id:{cid}"
+            if cid in seen_cids:
+                return None, f"duplicate_coalition_id:{cid}"
+            if expected_coalition_ids and cid not in expected_coalition_ids:
+                return None, f"unexpected_coalition_id:{cid}(expected={sorted(expected_coalition_ids)})"
+            seen_cids.add(cid)
+
+            if "members" not in entry:
+                return None, f"missing_required_key:members(coalition_id={cid})"
+            members = entry["members"]
+            if not isinstance(members, list) or not members:
+                return None, f"invalid_or_empty_members:coalition_id={cid}"
+
+            clean_members: list[str] = []
+            seen_in_coalition: set[str] = set()
+            for mid in members:
+                if not isinstance(mid, str) or not mid.strip():
+                    return None, f"invalid_member_type:coalition_id={cid}:{type(mid).__name__}"
+                mid_clean = mid.strip()
+                if valid_agent_ids and mid_clean not in valid_agent_ids:
+                    unknown_agents.append(mid_clean)
+                    continue
+                if mid_clean in seen_in_coalition:
+                    return None, f"duplicate_member_in_coalition:{cid}:{mid_clean}"
+                if mid_clean in seen_agents_global:
+                    return None, f"agent_in_multiple_coalitions:{mid_clean}"
+                seen_in_coalition.add(mid_clean)
+                seen_agents_global.add(mid_clean)
+                clean_members.append(mid_clean)
+
+            clean_subtasks: list[str] | None = None
+            if require_subtasks and "subtasks" not in entry:
+                return None, f"missing_required_key:subtasks(coalition_id={cid})"
+            if "subtasks" in entry:
+                raw_st = entry["subtasks"]
+                if not isinstance(raw_st, list):
+                    return None, f"invalid_type:subtasks(coalition_id={cid}):{type(raw_st).__name__}"
+                clean_subtasks = []
+                seen_st_in_coalition: set[str] = set()
+                for sid in raw_st:
+                    if not isinstance(sid, str) or not sid.strip():
+                        return None, f"invalid_subtask_type:coalition_id={cid}:{type(sid).__name__}"
+                    sid_clean = sid.strip()
+                    if sid_clean not in valid_subtask_ids:
+                        unknown_subtasks.append(sid_clean)
+                        continue
+                    if sid_clean in seen_st_in_coalition:
+                        return None, f"duplicate_subtask_in_coalition:{cid}:{sid_clean}"
+                    if sid_clean in seen_subtasks_global:
+                        return None, f"subtask_in_multiple_coalitions:{sid_clean}"
+                    seen_st_in_coalition.add(sid_clean)
+                    seen_subtasks_global.add(sid_clean)
+                    clean_subtasks.append(sid_clean)
+
+            clean_assignments: dict[str, list[str]] | None = None
+            if "assignments" in entry:
+                raw_assign = entry["assignments"]
+                if not isinstance(raw_assign, dict):
+                    return None, f"invalid_type:assignments(coalition_id={cid}):{type(raw_assign).__name__}"
+                clean_assignments = {}
+                for asid, aagents in raw_assign.items():
+                    if not isinstance(asid, str) or not asid.strip():
+                        return None, f"invalid_assignment_subtask_type:coalition_id={cid}"
+                    asid_clean = asid.strip()
+                    if asid_clean not in valid_subtask_ids:
+                        unknown_subtasks.append(asid_clean)
+                        continue
+                    if clean_subtasks is not None and asid_clean not in clean_subtasks:
+                        return None, f"assignment_subtask_not_in_coalition_subtasks:{cid}:{asid_clean}"
+                    if not isinstance(aagents, list) or not aagents:
+                        return None, f"invalid_or_empty_assignment_agents:{cid}:{asid_clean}"
+                    clean_aa: list[str] = []
+                    for aa in aagents:
+                        if not isinstance(aa, str) or not aa.strip():
+                            return None, f"invalid_assignment_agent_type:{cid}:{asid_clean}"
+                        aa_clean = aa.strip()
+                        if valid_agent_ids and aa_clean not in valid_agent_ids:
+                            unknown_agents.append(aa_clean)
+                            continue
+                        if aa_clean not in seen_in_coalition:
+                            return None, f"assignment_agent_not_in_coalition_members:{cid}:{asid_clean}:{aa_clean}"
+                        if aa_clean not in clean_aa:
+                            clean_aa.append(aa_clean)
+                    clean_assignments[asid_clean] = clean_aa
+
+            if (
+                not unknown_agents
+                and psi_matrix is not None
+                and len(clean_members) >= 2
+                and all(m in order_map for m in clean_members)
+            ):
+                gamma_k = coalition_feasibility_score([order_map[m] for m in clean_members], psi_matrix)
+                if gamma_k + 1e-9 < float(gamma_min):
+                    return (
+                        None,
+                        f"gamma_constraint_violated:coalition_id={cid}:gamma={gamma_k:.3f}<gamma_min={float(gamma_min):.3f}",
+                    )
+
+            out_entry: dict[str, Any] = {"coalition_id": cid, "members": clean_members}
+            if clean_subtasks is not None:
+                out_entry["subtasks"] = clean_subtasks
+            if clean_assignments is not None:
+                out_entry["assignments"] = clean_assignments
+            validated.append(out_entry)
+
+        if unknown_agents:
+            return None, f"unknown_agent_ids:{sorted(set(unknown_agents))[:8]}"
+        if unknown_subtasks:
+            return None, f"unknown_subtask_ids:{sorted(set(unknown_subtasks))[:8]}"
+        if valid_agent_ids and not validated:
+            return None, "empty_validated_coalitions"
+        if require_nonempty_subtasks_coverage and valid_subtask_ids and not seen_subtasks_global:
+            return None, "no_remaining_subtasks_assigned"
+        return validated, None
+
     def _record_structured_event(
         self,
         *,
@@ -976,6 +1259,8 @@ class DeviceLLMClient:
             self.usage.decompose_fallbacks += 1
         elif operation == "form_coalitions":
             self.usage.form_coalitions_fallbacks += 1
+        elif operation == "reallocate_remaining":
+            self.usage.reallocate_fallbacks += 1
         self.usage.operation_fallbacks[operation] = self.usage.operation_fallbacks.get(operation, 0) + 1
 
         self._record_structured_event(
@@ -1455,9 +1740,21 @@ class DeviceLLMClient:
         cqi_matrix: list[list[float]],
         *,
         scope_to_managed: bool = True,
+        expected_coalition_ids: list[int] | None = None,
+        agent_order: list[str] | None = None,
+        c1: float | None = None,
+        gamma_min: float | None = None,
+        require_nonempty_subtasks_coverage: bool = False,
     ) -> list[dict]:
         from src.llm.prompts import format_prompt
         from src.config import get_thresholds
+
+        thresholds = get_thresholds()
+        c1_val = float(c1 if c1 is not None else thresholds.get("C1", 50.0))
+        gamma_min_val = float(gamma_min if gamma_min is not None else thresholds.get("gamma_min", 0.3))
+
+        input_agent_ids = [self._agent_id(a) for a in agents if self._agent_id(a)]
+        matrix_agent_order = list(agent_order) if agent_order is not None else list(input_agent_ids)
 
         scoped_agents = agents
         if scope_to_managed and self.managed_agent_ids:
@@ -1465,31 +1762,164 @@ class DeviceLLMClient:
             scoped_agents = [
                 a
                 for a in agents
-                if str(a.get("agent_id", a.get("id", ""))) in managed
+                if self._agent_id(a) in managed
             ]
+        scoped_agent_ids = [self._agent_id(a) for a in scoped_agents if self._agent_id(a)]
+        valid_subtask_ids = [
+            str(s.get("id", s.get("subtask_id", "")))
+            for s in remaining_subtasks
+            if s.get("id") or s.get("subtask_id")
+        ]
 
-        gamma_min = get_thresholds().get("gamma_min", 0.3)
+        if self.config.get("use_mock", True):
+            # Preserve exact prompt structure & token accounting for deterministic mock golden baseline.
+            try:
+                prompt = (
+                    "You are a Device LLM performing post-switch coalition reallocation (Eq 31).\n\n"
+                    f"Remaining incomplete subtasks:\n{json.dumps(remaining_subtasks)}\n\n"
+                    f"Available agents:\n{json.dumps(scoped_agents)}\n\n"
+                    f"Distance matrix D(t):\n{json.dumps(distance_matrix)}\n\n"
+                    f"CQI matrix Q(t):\n{json.dumps(cqi_matrix)}\n\n"
+                    f"Reallocate ONLY remaining subtasks. Preserve all completed work. "
+                    f"Ensure Gamma_k >= Gamma_min ({gamma_min_val}) for every new coalition.\n\n"
+                    "Return ONLY valid JSON:\n"
+                    '{"coalitions": [{"coalition_id": 0, "members": ["agent_id"], "subtasks": ["T_j"]}, ...]}'
+                )
+            except Exception:
+                prompt = (
+                    f"Reallocate remaining subtasks for domain {self.node_id}.\n"
+                    f"Available agents: {json.dumps(scoped_agents)}\n"
+                    'Return JSON: {"coalitions": [...]}'
+                )
+            self.usage.structured_requests += 1
+            self.usage.reallocate_requests += 1
+            return self._execute_structured_request(
+                operation="reallocate_remaining",
+                caller="reallocate_remaining",
+                prompt=prompt,
+                expected_key="coalitions",
+                schema_hint="",
+                validator=lambda p: self._validate_reallocate_schema(
+                    p,
+                    set(scoped_agent_ids),
+                    set(valid_subtask_ids),
+                    require_subtasks=False,
+                ),
+                fallback_fn=lambda: self._mock_coalitions_from_inputs(scoped_agents),
+            )
+
+        # Real-LLM path: slice matrices cleanly to match scoped_agents if caller passed larger fleet matrices
+        sliced_dist = distance_matrix
+        sliced_cqi = cqi_matrix
+        effective_agent_order = list(scoped_agent_ids)
+        if (
+            distance_matrix
+            and cqi_matrix
+            and len(matrix_agent_order) == len(distance_matrix)
+            and len(matrix_agent_order) == len(cqi_matrix)
+            and len(scoped_agent_ids) != len(matrix_agent_order)
+        ):
+            idx_map = {aid: idx for idx, aid in enumerate(matrix_agent_order)}
+            if all(aid in idx_map for aid in scoped_agent_ids):
+                sel = [idx_map[aid] for aid in scoped_agent_ids]
+                sliced_dist = [[float(distance_matrix[r][c]) for c in sel] for r in sel]
+                sliced_cqi = [[float(cqi_matrix[r][c]) for c in sel] for r in sel]
+                effective_agent_order = list(scoped_agent_ids)
+        elif (
+            distance_matrix
+            and cqi_matrix
+            and len(matrix_agent_order) == len(distance_matrix)
+            and len(matrix_agent_order) == len(cqi_matrix)
+        ):
+            effective_agent_order = list(matrix_agent_order)
+
+        compact_agents = [
+            {
+                "id": self._agent_id(a),
+                "type": a.get("type", a.get("agent_type")),
+                "skills": a.get("skills", []),
+            }
+            for a in scoped_agents
+        ]
+        compact_subtasks = [
+            {
+                "id": str(s.get("id", s.get("subtask_id", ""))),
+                "skills": s.get("skills", s.get("required_skills", [])),
+                "target": s.get("target"),
+            }
+            for s in remaining_subtasks
+        ]
+
+        exp_cids = [int(c) for c in expected_coalition_ids] if expected_coalition_ids else []
+        exp_cid_set = set(exp_cids) if exp_cids else None
+        allowed_cids_desc = json.dumps(exp_cids) if exp_cids else "unique non-negative integers (0, 1, ...)"
+        ex_cid = exp_cids[0] if exp_cids else 0
+        ex_members = scoped_agent_ids[:2] if len(scoped_agent_ids) >= 2 else (scoped_agent_ids or ["robot_0"])
+        ex_subtasks = valid_subtask_ids[:1] if valid_subtask_ids else []
+
+        schema_hint = (
+            f"Agent ID order for D(t)/Q(t): {json.dumps(effective_agent_order)}\n"
+            f"Valid Coalition IDs: {allowed_cids_desc}\n"
+            f"Valid Agent IDs: {json.dumps(scoped_agent_ids)}\n"
+            f"Valid Remaining Subtask IDs: {json.dumps(valid_subtask_ids)}\n"
+            f'Expected exact JSON schema: {{"coalitions": [{{"coalition_id": {ex_cid}, "members": {json.dumps(ex_members)}, "subtasks": {json.dumps(ex_subtasks)}}}]}}\n'
+            "- Top-level key MUST be \"coalitions\" (non-empty list of objects).\n"
+            "- Every coalition MUST have unique integer \"coalition_id\", non-empty \"members\" from Valid Agent IDs, and \"subtasks\" list from Valid Remaining Subtask IDs.\n"
+            f"- Every coalition MUST satisfy Gamma_k >= {gamma_min_val} with C1={c1_val} (singletons always satisfy Gamma=1.0)."
+        )
+
         try:
             prompt = format_prompt(
                 "reallocate",
-                remaining_subtasks=json.dumps(remaining_subtasks),
-                agents=json.dumps(scoped_agents),
-                distance_matrix=json.dumps(distance_matrix),
-                cqi_matrix=json.dumps(cqi_matrix),
-                gamma_min=str(gamma_min),
+                remaining_subtasks=json.dumps(compact_subtasks),
+                agent_id_order=json.dumps(effective_agent_order),
+                agents=json.dumps(compact_agents),
+                distance_matrix=json.dumps(sliced_dist),
+                cqi_matrix=json.dumps(sliced_cqi),
+                allowed_coalition_ids=str(allowed_cids_desc),
+                valid_agent_ids=json.dumps(scoped_agent_ids),
+                valid_subtask_ids=json.dumps(valid_subtask_ids),
+                gamma_min=str(gamma_min_val),
+                c1=str(c1_val),
+                example_coalition_id=str(ex_cid),
+                example_members=json.dumps(ex_members),
+                example_subtasks=json.dumps(ex_subtasks),
             )
         except (FileNotFoundError, KeyError):
             prompt = (
                 f"Reallocate remaining subtasks for domain {self.node_id}.\n"
-                f"Managed agents: {self.managed_agent_ids}\n"
-                f"Remaining: {json.dumps(remaining_subtasks)}\n"
-                f"Agents: {json.dumps(scoped_agents)}\n"
-                f"D: {json.dumps(distance_matrix)}, Q: {json.dumps(cqi_matrix)}\n"
-                'Return JSON: {"coalitions": [...]}'
+                f"Remaining: {json.dumps(compact_subtasks)}\n"
+                f"Agent ID order: {json.dumps(effective_agent_order)}\n"
+                f"Agents: {json.dumps(compact_agents)}\n"
+                f"Distance matrix D(t): {json.dumps(sliced_dist)}\n"
+                f"CQI matrix Q(t): {json.dumps(sliced_cqi)}\n"
+                f"{schema_hint}\n"
+                "Return ONLY valid JSON with no markdown and no explanation."
             )
-        raw = self.complete(prompt, caller="reallocate_remaining")
-        result = self._parse_json_response(raw)
-        return result.get("coalitions", [])
+
+        self.usage.structured_requests += 1
+        self.usage.reallocate_requests += 1
+        return self._execute_structured_request(
+            operation="reallocate_remaining",
+            caller="reallocate_remaining",
+            prompt=prompt,
+            expected_key="coalitions",
+            schema_hint=schema_hint,
+            validator=lambda p: self._validate_reallocate_schema(
+                p,
+                set(scoped_agent_ids),
+                set(valid_subtask_ids),
+                expected_coalition_ids=exp_cid_set,
+                distance_matrix=sliced_dist,
+                cqi_matrix=sliced_cqi,
+                agent_order=effective_agent_order,
+                c1=c1_val,
+                gamma_min=gamma_min_val,
+                require_subtasks=True,
+                require_nonempty_subtasks_coverage=require_nonempty_subtasks_coverage,
+            ),
+            fallback_fn=lambda: self._mock_coalitions_from_inputs(scoped_agents),
+        )
 
 def aggregate_device_usage(device_llms: dict[str, DeviceLLMClient]) -> DeviceLLMUsage:
     total = DeviceLLMUsage()
@@ -1528,6 +1958,8 @@ def aggregate_device_usage(device_llms: dict[str, DeviceLLMClient]) -> DeviceLLM
         total.decompose_fallbacks += client.usage.decompose_fallbacks
         total.form_coalitions_requests += client.usage.form_coalitions_requests
         total.form_coalitions_fallbacks += client.usage.form_coalitions_fallbacks
+        total.reallocate_requests += client.usage.reallocate_requests
+        total.reallocate_fallbacks += client.usage.reallocate_fallbacks
         for op, cnt in client.usage.operation_counts.items():
             total.operation_counts[op] = total.operation_counts.get(op, 0) + int(cnt)
         for op, cnt in client.usage.operation_fallbacks.items():

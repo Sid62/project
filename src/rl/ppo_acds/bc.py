@@ -39,6 +39,8 @@ def aggregate_llm_verifications(results: list[dict[str, Any]]) -> dict[str, Any]
         "decompose_fallbacks": 0,
         "form_coalitions_requests": 0,
         "form_coalitions_fallbacks": 0,
+        "reallocate_requests": 0,
+        "reallocate_fallbacks": 0,
         "contaminated_episodes": 0,
         "clean_episodes": 0,
         "operation_counts": {},
@@ -73,6 +75,8 @@ def aggregate_llm_verifications(results: list[dict[str, Any]]) -> dict[str, Any]
             "decompose_fallbacks",
             "form_coalitions_requests",
             "form_coalitions_fallbacks",
+            "reallocate_requests",
+            "reallocate_fallbacks",
         ):
             agg[k] += int(v.get(k, 0))
         if int(v.get("fallback_responses", 0)) > 0:
@@ -101,6 +105,8 @@ def aggregate_llm_verifications(results: list[dict[str, Any]]) -> dict[str, Any]
                     "decompose_fallbacks": 0,
                     "form_coalitions_requests": 0,
                     "form_coalitions_fallbacks": 0,
+                    "reallocate_requests": 0,
+                    "reallocate_fallbacks": 0,
                     "fallback_responses": 0,
                     "mock_responses": 0,
                     "provider_failures": 0,
@@ -121,6 +127,8 @@ def aggregate_llm_verifications(results: list[dict[str, Any]]) -> dict[str, Any]
                 "decompose_fallbacks",
                 "form_coalitions_requests",
                 "form_coalitions_fallbacks",
+                "reallocate_requests",
+                "reallocate_fallbacks",
                 "fallback_responses",
                 "mock_responses",
                 "provider_failures",

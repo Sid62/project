@@ -33,6 +33,8 @@ class FailureReport:
     domain: str | None = None
     operation: str | None = None
     response_preview: str | None = None
+    http_status: int | None = None
+    http_error_details: dict[str, Any] | None = None
     timestamp: str = field(
         default_factory=lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     )
@@ -45,6 +47,15 @@ class FailureReport:
         extra = ""
         if self.domain or self.operation:
             extra += f"\nDomain: {self.domain}\nOperation: {self.operation}"
+        if self.http_status is not None:
+            extra += f"\nHTTPStatus: {self.http_status}"
+        if self.http_error_details:
+            d = self.http_error_details
+            extra += (
+                f"\nEndpoint: {d.get('endpoint')}"
+                f"\nServedModel: {d.get('served_model_id')}"
+                f"\nPromptChars: {d.get('prompt_chars')} EstPromptTokens: {d.get('estimated_prompt_tokens')} MaxTokens: {d.get('requested_max_tokens')}"
+            )
         if self.response_preview:
             extra += f"\nResponsePreview: {self.response_preview}"
         print(

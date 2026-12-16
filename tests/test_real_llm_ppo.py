@@ -54,6 +54,25 @@ def _fake_cloud_api(prompt: str, system: str = "") -> tuple[str, int, int, int, 
 def _fake_vllm_call(self, prompt: str) -> tuple[str, int, int, int, bool]:
     pl = prompt.lower()
     managed = self.managed_agent_ids or [self.node_id]
+    if "reallocate" in pl or "coalition reallocation" in pl:
+        cids = self._extract_labeled_json(prompt, "Valid Coalition IDs")
+        cid = int(cids[0]) if isinstance(cids, list) and cids else 0
+        valid_agents = self._extract_labeled_json(prompt, "Agent ID order")
+        members = [str(valid_agents[0])] if isinstance(valid_agents, list) and valid_agents else [managed[0]]
+        rem_subtasks = self._extract_labeled_json(prompt, "Remaining incomplete subtasks")
+        if isinstance(rem_subtasks, list) and rem_subtasks:
+            first_st = rem_subtasks[0]
+            subtasks = [str(first_st.get("id", first_st.get("subtask_id", "")))] if isinstance(first_st, dict) else [str(first_st)]
+        else:
+            valid_subtasks = self._extract_labeled_json(prompt, "Valid Remaining Subtask IDs")
+            subtasks = [str(valid_subtasks[0])] if isinstance(valid_subtasks, list) and valid_subtasks else []
+        return (
+            json.dumps({"coalitions": [{"coalition_id": cid, "members": members, "subtasks": subtasks}]}),
+            25,
+            15,
+            40,
+            True,
+        )
     if "decompose" in pl or "task decomposer" in pl:
         return (
             json.dumps({"assignments": {"T_0": [managed[0]]}}),
@@ -490,10 +509,19 @@ def test_parse_fallback_policy_and_attribution(monkeypatch, tmp_path):
     assert v["fallback_rate_vs_device_calls"] == pytest.approx(v["fallback_responses"] / v["device_real_calls"])
     assert v["fallback_rate"] > v["fallback_rate_vs_device_calls"]
     assert v["operation_fallbacks"].get("decompose", 0) == v["decompose_fallbacks"]
-    # Decentralized global decompose & form_coalitions route through first registered domain ("uav")
+    # Decentralized global decompose & form_coalitions route through first registered domain ("uav"),
+    # while post-switch reallocate_remaining attributes to the coalition's leader domain (e.g. "robot").
     assert "uav" in v["domain_breakdown"]
     assert v["domain_breakdown"]["uav"]["decompose_fallbacks"] == v["decompose_fallbacks"]
-    assert v["domain_breakdown"]["uav"]["structured_requests"] >= v["structured_requests"]
+    assert v["domain_breakdown"]["uav"]["structured_requests"] >= (
+        v["decompose_requests"] + v["form_coalitions_requests"]
+    )
+    assert sum(d["structured_requests"] for d in v["domain_breakdown"].values()) == v["structured_requests"]
+    assert v["structured_requests"] == (
+        v["decompose_requests"] + v["form_coalitions_requests"] + v["reallocate_requests"]
+    )
+    assert v["reallocate_requests"] >= 1
+    assert v["domain_breakdown"]["robot"]["reallocate_requests"] == v["reallocate_requests"]
 
     # End-to-end bounded train_ppo_acds run produces manifest with REAL_WITH_PARSE_FALLBACKS
     argv = [

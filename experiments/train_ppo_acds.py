@@ -108,6 +108,8 @@ def _empty_llm_counters() -> dict[str, Any]:
         "decompose_fallbacks": 0,
         "form_coalitions_requests": 0,
         "form_coalitions_fallbacks": 0,
+        "reallocate_requests": 0,
+        "reallocate_fallbacks": 0,
         "contaminated_episodes": 0,
         "clean_episodes": 0,
         "fallback_rate": 0.0,
@@ -145,6 +147,8 @@ def _merge_llm_counters(dst: dict[str, Any], src: dict[str, Any]) -> None:
         "decompose_fallbacks",
         "form_coalitions_requests",
         "form_coalitions_fallbacks",
+        "reallocate_requests",
+        "reallocate_fallbacks",
         "contaminated_episodes",
         "clean_episodes",
     ):
@@ -177,6 +181,8 @@ def _merge_llm_counters(dst: dict[str, Any], src: dict[str, Any]) -> None:
                 "decompose_fallbacks": 0,
                 "form_coalitions_requests": 0,
                 "form_coalitions_fallbacks": 0,
+                "reallocate_requests": 0,
+                "reallocate_fallbacks": 0,
                 "fallback_responses": 0,
                 "mock_responses": 0,
                 "provider_failures": 0,
@@ -197,6 +203,8 @@ def _merge_llm_counters(dst: dict[str, Any], src: dict[str, Any]) -> None:
             "decompose_fallbacks",
             "form_coalitions_requests",
             "form_coalitions_fallbacks",
+            "reallocate_requests",
+            "reallocate_fallbacks",
             "fallback_responses",
             "mock_responses",
             "provider_failures",
@@ -561,23 +569,39 @@ def _init_scheduler_state(hp: PPOHyperparams, target_iterations: int) -> dict[st
         "target_iterations": int(target_iterations),
         "start_lr": float(hp.lr),
         "end_lr": 0.0,
+        "lr_anchor_iter": 0,
+        "lr_mode": "fresh",
         "start_entropy": float(hp.entropy_coef_start),
         "end_entropy": float(hp.entropy_coef_end),
+        "ent_anchor_iter": 0,
+        "ent_mode": "fresh",
         "last_lr": float(hp.lr),
         "last_entropy": float(hp.entropy_coef_start),
+        "optimizer_reset_count": 0,
     }
 
 
-def _compute_schedule_values(sched: dict[str, Any], it: int) -> tuple[float, float]:
-    anchor = int(sched["anchor_iter"])
-    target = int(sched["target_iterations"])
-    if anchor <= 0:
-        frac = max(0.0, 1.0 - float(it - 1) / float(max(1, target)))
-    else:
+def _schedule_fraction(it: int, anchor: int, target: int, mode: str) -> float:
+    if mode == "fresh":
         span = max(1, target - anchor)
-        frac = max(0.0, 1.0 - float(it - anchor) / float(span))
-    cur_lr = float(sched["end_lr"]) + (float(sched["start_lr"]) - float(sched["end_lr"])) * frac
-    cur_ent = float(sched["end_entropy"]) + (float(sched["start_entropy"]) - float(sched["end_entropy"])) * frac
+        return max(0.0, 1.0 - float(it - anchor - 1) / float(span))
+    # Continuous monotonic extension without jumping or hitting 0 before target+1
+    span = max(1, target - anchor)
+    return max(0.0, 1.0 - float(it - anchor) / float(span + 1))
+
+
+def _compute_schedule_values(sched: dict[str, Any], it: int) -> tuple[float, float]:
+    target = int(sched["target_iterations"])
+    lr_anchor = int(sched.get("lr_anchor_iter", sched.get("anchor_iter", 0)))
+    ent_anchor = int(sched.get("ent_anchor_iter", sched.get("anchor_iter", 0)))
+    default_mode = "fresh" if int(sched.get("anchor_iter", 0)) <= 0 else "continue"
+    lr_mode = str(sched.get("lr_mode", default_mode))
+    ent_mode = str(sched.get("ent_mode", default_mode))
+
+    lr_frac = _schedule_fraction(it, lr_anchor, target, lr_mode)
+    ent_frac = _schedule_fraction(it, ent_anchor, target, ent_mode)
+    cur_lr = float(sched["end_lr"]) + (float(sched["start_lr"]) - float(sched["end_lr"])) * lr_frac
+    cur_ent = float(sched["end_entropy"]) + (float(sched["start_entropy"]) - float(sched["end_entropy"])) * ent_frac
     return cur_lr, cur_ent
 
 
@@ -589,6 +613,8 @@ def _resolve_scheduler_on_resume(
     saved_target: int,
     new_target: int,
     last_completed_iter: int,
+    reset_optimizer: bool = False,
+    resume_lr: float | None = None,
 ) -> tuple[dict[str, Any], bool]:
     sched = state.get("scheduler_state")
     if not isinstance(sched, dict):
@@ -605,34 +631,66 @@ def _resolve_scheduler_on_resume(
             "target_iterations": int(saved_target),
             "start_lr": float(hp.lr),
             "end_lr": 0.0,
+            "lr_anchor_iter": 0,
+            "lr_mode": "fresh",
             "start_entropy": float(hp.entropy_coef_start),
             "end_entropy": float(hp.entropy_coef_end),
+            "ent_anchor_iter": 0,
+            "ent_mode": "fresh",
             "last_lr": last_lr,
             "last_entropy": last_ent,
+            "optimizer_reset_count": 0,
         }
     else:
         sched = dict(sched)
 
     prev_target = int(sched["target_iterations"])
-    if int(new_target) == prev_target:
-        return sched, False
-
     if int(new_target) < prev_target or int(new_target) < int(last_completed_iter):
         raise ValueError(
             f"Cannot shrink total_iterations from {prev_target} (completed={last_completed_iter}) to {new_target}."
         )
 
-    # Monotonic extension (e.g. 2 -> 40): rebase smoothly from the last saved LR and entropy
+    if reset_optimizer:
+        effective_resume_lr = float(resume_lr) if resume_lr is not None else float(hp.lr)
+        if effective_resume_lr <= 0.0:
+            raise ValueError(f"Resume LR must be > 0 when resetting optimizer, got {effective_resume_lr}")
+        target_changed = int(new_target) != prev_target
+        reset_sched = {
+            "anchor_iter": int(last_completed_iter),
+            "target_iterations": int(new_target),
+            "start_lr": effective_resume_lr,
+            "end_lr": 0.0,
+            "lr_anchor_iter": int(last_completed_iter),
+            "lr_mode": "fresh",
+            "start_entropy": float(sched["last_entropy"]) if target_changed else float(sched.get("start_entropy", hp.entropy_coef_start)),
+            "end_entropy": float(hp.entropy_coef_end),
+            "ent_anchor_iter": int(last_completed_iter) if target_changed else int(sched.get("ent_anchor_iter", sched.get("anchor_iter", 0))),
+            "ent_mode": "continue" if target_changed else str(sched.get("ent_mode", "fresh" if int(sched.get("anchor_iter", 0)) <= 0 else "continue")),
+            "last_lr": effective_resume_lr,
+            "last_entropy": float(sched["last_entropy"]),
+            "optimizer_reset_count": int(sched.get("optimizer_reset_count", 0)) + 1,
+        }
+        return reset_sched, True
+
+    if int(new_target) == prev_target:
+        return sched, False
+
+    # Ordinary monotonic extension (e.g. 2 -> 40): rebase smoothly from the last saved LR and entropy
     # so the first resumed iteration never jumps upward.
     rebased = {
         "anchor_iter": int(last_completed_iter),
         "target_iterations": int(new_target),
         "start_lr": float(sched["last_lr"]),
         "end_lr": 0.0,
+        "lr_anchor_iter": int(last_completed_iter),
+        "lr_mode": "continue",
         "start_entropy": float(sched["last_entropy"]),
         "end_entropy": float(hp.entropy_coef_end),
+        "ent_anchor_iter": int(last_completed_iter),
+        "ent_mode": "continue",
         "last_lr": float(sched["last_lr"]),
         "last_entropy": float(sched["last_entropy"]),
+        "optimizer_reset_count": int(sched.get("optimizer_reset_count", 0)),
     }
     return rebased, True
 
@@ -779,6 +837,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Start fresh even if trainer_state_last.pt already exists in --out.",
     )
+    parser.add_argument(
+        "--resume-reset-optimizer",
+        action="store_true",
+        help="Explicitly reset Adam optimizer state and start a fresh LR schedule when resuming.",
+    )
+    parser.add_argument(
+        "--resume-lr",
+        type=float,
+        default=None,
+        help="Explicit positive initial LR to use with --resume-reset-optimizer (defaults to configured LR).",
+    )
 
     # Real-LLM controls
     parser.add_argument("--real-llm", action="store_true", help="Use real NVIDIA + vLLM inference.")
@@ -814,6 +883,11 @@ def main() -> int:
         raise ValueError(f"--iterations-per-run must be >= 1, got {args.iterations_per_run}")
     if args.fresh and args.resume_from is not None:
         raise ValueError("Cannot specify both --fresh and --resume-from.")
+    if args.resume_lr is not None:
+        if not args.resume_reset_optimizer:
+            raise ValueError("--resume-lr requires --resume-reset-optimizer.")
+        if float(args.resume_lr) <= 0.0:
+            raise ValueError(f"--resume-lr must be > 0.0, got {args.resume_lr}")
 
     if args.val_seeds_count < 1 or args.val_seeds_count > len(VAL_SEEDS):
         raise ValueError(f"--val-seeds-count must be in [1, {len(VAL_SEEDS)}], got {args.val_seeds_count}")
@@ -899,6 +973,8 @@ def main() -> int:
             )
 
     resuming = resume_path is not None
+    if args.resume_reset_optimizer and not resuming:
+        raise ValueError("--resume-reset-optimizer requires an existing checkpoint to resume from.")
     loaded_state: dict[str, Any] | None = None
     saved_target_iterations = int(args.iterations)
     if resuming:
@@ -1055,8 +1131,15 @@ def main() -> int:
                 ref_norm = RunningNorm.from_state_dict(state["ref_norm_state"])
 
                 attempt = int(state["attempt"])
-                optimizer = torch.optim.Adam(model.parameters(), lr=hp.lr, eps=1e-5)
-                optimizer.load_state_dict(state["optimizer_state_dict"])
+                last_completed_iter = int(state["iteration"])
+                start_iter = last_completed_iter + 1
+
+                if args.resume_reset_optimizer:
+                    resume_init_lr = float(args.resume_lr) if args.resume_lr is not None else float(hp.lr)
+                    optimizer = torch.optim.Adam(model.parameters(), lr=resume_init_lr, eps=1e-5)
+                else:
+                    optimizer = torch.optim.Adam(model.parameters(), lr=hp.lr, eps=1e-5)
+                    optimizer.load_state_dict(state["optimizer_state_dict"])
 
                 sample_rng = np.random.Generator(np.random.PCG64())
                 sample_rng.bit_generator.state = state["sample_rng_state"]
@@ -1079,8 +1162,6 @@ def main() -> int:
                         pass
                 llm_counters = copy.deepcopy(state.get("llm_counters", _empty_llm_counters()))
                 ppo_train_seeds_used = list(state.get("ppo_train_seeds_used", []))
-                last_completed_iter = int(state["iteration"])
-                start_iter = last_completed_iter + 1
 
                 scheduler_state, rebased = _resolve_scheduler_on_resume(
                     state,
@@ -1089,6 +1170,8 @@ def main() -> int:
                     saved_target=saved_target_iterations,
                     new_target=int(args.iterations),
                     last_completed_iter=last_completed_iter,
+                    reset_optimizer=bool(args.resume_reset_optimizer),
+                    resume_lr=args.resume_lr,
                 )
 
                 print("[RESUME] Existing checkpoint detected")
@@ -1096,11 +1179,25 @@ def main() -> int:
                 print(f"[RESUME] New total training target: {args.iterations}")
                 print(f"[RESUME] Next iteration: {start_iter}")
                 print("[RESUME] Previous BC training will be skipped")
-                print("[RESUME] Optimizer and RNG states restored")
+                if args.resume_reset_optimizer:
+                    rem_iters = max(1, int(args.iterations) - last_completed_iter)
+                    print(
+                        f"[RESUME] Optimizer reset: preserved Actor-Critic weights, reset Adam state, "
+                        f"fresh LR schedule start_lr={scheduler_state['start_lr']:.7g} over {rem_iters} remaining iterations"
+                    )
+                    print("[RESUME] RNG states and normalizer restored")
+                else:
+                    print("[RESUME] Optimizer and RNG states restored")
+                    if float(scheduler_state.get("last_lr", 0.0)) <= 0.0:
+                        print(
+                            "[RESUME][WARN] Saved scheduler last_lr=0.0; ordinary resume keeps LR=0.0. "
+                            "Pass --resume-reset-optimizer (and optional --resume-lr) to reinitialize Adam and LR schedule."
+                        )
                 print("[RESUME] Previous training logs preserved")
                 if rebased:
                     print(
-                        f"[RESUME] Schedule rebased without jump: anchor={scheduler_state['anchor_iter']}, "
+                        f"[RESUME] Schedule updated: anchor={scheduler_state['lr_anchor_iter']}, "
+                        f"mode={scheduler_state['lr_mode']}, "
                         f"start_lr={scheduler_state['start_lr']:.7g}, start_entropy={scheduler_state['start_entropy']:.7g} "
                         f"-> target={args.iterations}"
                     )
@@ -1215,6 +1312,11 @@ def main() -> int:
                     trajectories = [r["trajectory"] for r in results]
                     batch = RolloutBatch.from_episodes(trajectories, gamma=hp.gamma, gae_lambda=hp.gae_lambda)
 
+                    effective_lr = float(optimizer.param_groups[0]["lr"]) if optimizer.param_groups else float(cur_lr)
+                    print(
+                        f"[PPO it={it:02d}] pre_update effective_lr={effective_lr:.7g} "
+                        f"entropy_coef={cur_ent:.7g}"
+                    )
                     stats = ppo_update(
                         model=model,
                         ref_model=ref_model,
@@ -1287,12 +1389,14 @@ def main() -> int:
                         print(
                             f"[PPO it={it:02d}] ret={np.mean(ep_returns):.3f} succ={mean_succ:.2f}% "
                             f"ovr={ovr_rate:.3f} kl={stats['approx_kl']:.4f} kl_ref={stats['kl_ref']:.4f} "
+                            f"lr={stats['effective_lr']:.7g} param_delta={stats['param_update_norm']:.3e} "
                             f"val={val_res['mean_ppo_success']:.2f}% (Δ={val_res['mean_delta_pp']:+.2f} pp, best_it={best_iter})"
                         )
                     else:
                         print(
                             f"[PPO it={it:02d}] ret={np.mean(ep_returns):.3f} succ={mean_succ:.2f}% "
-                            f"ovr={ovr_rate:.3f} kl={stats['approx_kl']:.4f} ev={stats['explained_variance']:.3f}"
+                            f"ovr={ovr_rate:.3f} kl={stats['approx_kl']:.4f} ev={stats['explained_variance']:.3f} "
+                            f"lr={stats['effective_lr']:.7g} param_delta={stats['param_update_norm']:.3e}"
                         )
 
                     log_rows.append(

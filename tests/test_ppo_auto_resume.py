@@ -492,3 +492,204 @@ def test_checkpoint_extension_2_to_40_schedule_continuity_and_notebook(monkeypat
         assert "ppo_real_smoke" in c33
         assert "git push" not in c33 and "git commit" not in c33
 
+
+def test_resume_zero_lr_checkpoint_with_fresh_optimizer_preserves_weights_and_updates(
+    monkeypatch, tmp_path, capsys
+):
+    """Issue 1: Resume a completed checkpoint with last_lr=0 using --resume-reset-optimizer.
+
+    Verifies:
+      - Ordinary resume does NOT silently alter LR=0.0.
+      - --resume-reset-optimizer preserves Actor-Critic model weights, RNG states,
+        normalizer, ref policy, and training logs.
+      - Resets Adam state, schedules remaining 6 iterations (11..16) with positive LR.
+      - Logs effective_lr before every update and actually changes model weights.
+    """
+    torch = pytest.importorskip("torch")
+    from experiments import train_ppo_acds as train_cli
+
+    out_dir = tmp_path / "zero_lr_ckpt"
+    base_argv = [
+        "train_ppo_acds.py",
+        "--seed", "42",
+        "--workers", "1",
+        "--bc-seeds", "1",
+        "--val-seeds-count", "2",
+        "--iterations", "10",
+        "--episodes-per-iter", "3",
+        "--eval-interval", "5",
+        "--max-steps", "12",
+        "--scenarios", "logistics",
+        "--out", str(out_dir),
+    ]
+    monkeypatch.setattr(sys, "argv", list(base_argv))
+    assert train_cli.main() == 0
+
+    st10_path = out_dir / "trainer_state_last.pt"
+    st10 = torch.load(st10_path, map_location="cpu", weights_only=False)
+    assert st10["iteration"] == 10
+
+    # Simulate the exact degraded checkpoint described in Issue 1:
+    # completed iteration=10, optimizer lr=0.0, scheduler start_lr=0.0, last_lr=0.0, CSV rows 4..10 zero LR
+    for pg in st10["optimizer_state_dict"]["param_groups"]:
+        pg["lr"] = 0.0
+    st10["scheduler_state"]["start_lr"] = 0.0
+    st10["scheduler_state"]["last_lr"] = 0.0
+    st10["scheduler_state"]["anchor_iter"] = 4
+    st10["scheduler_state"]["lr_anchor_iter"] = 4
+    st10["scheduler_state"]["lr_mode"] = "continue"
+    for row in st10["log_rows"]:
+        if int(row["iteration"]) >= 4:
+            row["lr"] = 0.0
+    torch.save(st10, st10_path)
+    with open(out_dir / "train_log.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(st10["log_rows"][0].keys()))
+        w.writeheader()
+        w.writerows(st10["log_rows"])
+
+    saved_weights = {k: v.clone() for k, v in st10["model_state_dict"].items()}
+    saved_ref_weights = {k: v.clone() for k, v in st10["ref_model_state_dict"].items()}
+    saved_norm_state = dict(st10["norm_state"])
+    saved_sample_rng = st10["sample_rng_state"]
+    saved_update_rng = st10["update_rng_state"]
+
+    # 1. Ordinary resume WITHOUT --resume-reset-optimizer must NOT silently alter LR=0.0
+    ord_dir = tmp_path / "ord_copy"
+    ord_dir.mkdir(parents=True, exist_ok=True)
+    for item in out_dir.iterdir():
+        if item.is_file():
+            (ord_dir / item.name).write_bytes(item.read_bytes())
+
+    capsys.readouterr()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_ppo_acds.py",
+            "--seed", "42",
+            "--workers", "1",
+            "--bc-seeds", "1",
+            "--val-seeds-count", "2",
+            "--iterations", "16",
+            "--iterations-per-run", "1",
+            "--episodes-per-iter", "3",
+            "--eval-interval", "5",
+            "--max-steps", "12",
+            "--scenarios", "logistics",
+            "--out", str(ord_dir),
+        ],
+    )
+    assert train_cli.main() == 0
+    ord_out = capsys.readouterr().out
+    assert "Saved scheduler last_lr=0.0" in ord_out
+    with open(ord_dir / "train_log.csv", encoding="utf-8") as f:
+        ord_rows = list(csv.DictReader(f))
+    assert float(ord_rows[-1]["lr"]) == pytest.approx(0.0, abs=1e-12)
+
+    # 2. Explicit --resume-reset-optimizer --resume-lr 0.00024 over iterations 11..16 (run 11..12 first)
+    with pytest.raises(ValueError, match="--resume-reset-optimizer"):
+        monkeypatch.setattr(sys, "argv", base_argv + ["--resume-lr", "0.00024"])
+        train_cli.main()
+
+    pre_update_weights_seen: list[dict[str, Any]] = []
+    update_stats_seen: list[dict[str, float]] = []
+    opt_states_before_update: list[int] = []
+    orig_ppo_update = train_cli.ppo_update
+
+    def _spy_update(**kwargs):
+        if not pre_update_weights_seen:
+            pre_update_weights_seen.append(
+                {k: v.detach().clone() for k, v in kwargs["model"].state_dict().items()}
+            )
+            opt_states_before_update.append(len(kwargs["optimizer"].state))
+        stats = orig_ppo_update(**kwargs)
+        update_stats_seen.append(dict(stats))
+        return stats
+
+    capsys.readouterr()
+    with patch.object(train_cli, "collect_bc_dataset", side_effect=AssertionError("BC must be skipped")), \
+         patch.object(train_cli, "train_bc", side_effect=AssertionError("BC train must be skipped")), \
+         patch.object(train_cli, "ppo_update", side_effect=_spy_update):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "train_ppo_acds.py",
+                "--seed", "42",
+                "--workers", "1",
+                "--bc-seeds", "1",
+                "--val-seeds-count", "2",
+                "--iterations", "16",
+                "--iterations-per-run", "2",
+                "--episodes-per-iter", "3",
+                "--eval-interval", "5",
+                "--max-steps", "12",
+                "--scenarios", "logistics",
+                "--resume-reset-optimizer",
+                "--resume-lr", "0.00024",
+                "--out", str(out_dir),
+            ],
+        )
+        assert train_cli.main() == 0
+
+    res_out = capsys.readouterr().out
+    assert "pre_update effective_lr=0.00024" in res_out
+    assert "param_delta=" in res_out
+
+    # Preserved restored weights identically before iteration 11 update, and fresh Adam state
+    assert pre_update_weights_seen, "ppo_update was not called"
+    for k, orig_tensor in saved_weights.items():
+        assert torch.equal(pre_update_weights_seen[0][k], orig_tensor)
+    assert opt_states_before_update[0] == 0  # fresh Adam had empty moment state before first step
+
+    # Positive LR and actual model parameter change verified
+    assert len(update_stats_seen) == 2
+    assert update_stats_seen[0]["effective_lr"] == pytest.approx(0.00024, abs=1e-9)
+    assert update_stats_seen[1]["effective_lr"] == pytest.approx(0.00020, abs=1e-9)
+    assert update_stats_seen[0]["param_update_norm"] > 0.0
+    assert update_stats_seen[0]["weights_changed"] == 1.0
+
+    st12 = torch.load(out_dir / "trainer_state_last.pt", map_location="cpu", weights_only=False)
+    assert st12["iteration"] == 12
+    assert st12["scheduler_state"]["lr_mode"] == "fresh"
+    assert st12["scheduler_state"]["lr_anchor_iter"] == 10
+    assert st12["scheduler_state"]["optimizer_reset_count"] == 1
+    assert float(st12["scheduler_state"]["last_lr"]) > 0.0
+    for k, ref_tensor in saved_ref_weights.items():
+        assert torch.equal(st12["ref_model_state_dict"][k], ref_tensor)
+    assert st12["norm_state"]["count"] >= saved_norm_state["count"]
+    assert st12["sample_rng_state"] != saved_sample_rng
+    assert st12["update_rng_state"] != saved_update_rng
+    assert any(not torch.equal(st12["model_state_dict"][k], saved_weights[k]) for k in saved_weights)
+
+    # 3. Continue remaining iterations 13..16 normally (no reset flag needed) and stay positive through 16
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_ppo_acds.py",
+            "--seed", "42",
+            "--workers", "1",
+            "--bc-seeds", "1",
+            "--val-seeds-count", "2",
+            "--iterations", "16",
+            "--iterations-per-run", "4",
+            "--episodes-per-iter", "3",
+            "--eval-interval", "5",
+            "--max-steps", "12",
+            "--scenarios", "logistics",
+            "--out", str(out_dir),
+        ],
+    )
+    assert train_cli.main() == 0
+
+    with open(out_dir / "train_log.csv", encoding="utf-8") as f:
+        rows_1_16 = list(csv.DictReader(f))
+    assert [int(r["iteration"]) for r in rows_1_16] == list(range(1, 17))
+    resumed_lrs = [float(r["lr"]) for r in rows_1_16[10:16]]
+    expected_lrs = [0.00024 * (6 - k) / 6.0 for k in range(6)]
+    for got, exp in zip(resumed_lrs, expected_lrs):
+        assert got == pytest.approx(exp, abs=1e-7)
+        assert got > 0.0
+
+

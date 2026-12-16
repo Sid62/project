@@ -185,6 +185,38 @@ class PostSwitchReallocator:
             if str(a.get("agent_id", a.get("id", ""))) in member_set
         ]
 
+    def slice_coalition_inputs(
+        self,
+        members: list[str],
+        fleet: AgentFleet,
+        distance_matrix: np.ndarray,
+        cqi_matrix: np.ndarray,
+    ) -> tuple[list[dict[str, Any]], list[str], np.ndarray, np.ndarray]:
+        """Slice fleet distance/CQI matrices to a single coalition with explicit agent-ID order."""
+        id_to_idx = {a.agent_id: i for i, a in enumerate(fleet.agents)}
+        fleet_dicts = {
+            str(a.get("agent_id", a.get("id", ""))): a
+            for a in fleet.to_dict_list()
+        }
+        agent_id_order: list[str] = []
+        seen: set[str] = set()
+        for mid in members:
+            m_clean = str(mid)
+            if m_clean in id_to_idx and m_clean not in seen:
+                seen.add(m_clean)
+                agent_id_order.append(m_clean)
+
+        ordered_agents = [fleet_dicts[aid] for aid in agent_id_order]
+        if not agent_id_order:
+            return [], [], np.zeros((0, 0), dtype=float), np.zeros((0, 0), dtype=float)
+
+        indices = [id_to_idx[aid] for aid in agent_id_order]
+        d_arr = np.asarray(distance_matrix, dtype=float)
+        q_arr = np.asarray(cqi_matrix, dtype=float)
+        sliced_dist = d_arr[np.ix_(indices, indices)].copy()
+        sliced_cqi = q_arr[np.ix_(indices, indices)].copy()
+        return ordered_agents, agent_id_order, sliced_dist, sliced_cqi
+
     def _distributed_realloc_coalition(
         self,
         coalition: dict,
@@ -208,13 +240,30 @@ class PostSwitchReallocator:
         peer_domains = [d for d in domains if d != leader_domain]
 
         t0 = time.perf_counter()
-        proposal = leader_client.reallocate_remaining(
-            remaining,
-            self._coalition_agent_dicts(members, fleet),
-            distance_matrix.tolist(),
-            cqi_matrix.tolist(),
-            scope_to_managed=False,
-        )
+        if bool(leader_client.config.get("use_mock", True)):
+            # Preserve exact legacy mock inputs for deterministic golden baseline tokens.
+            proposal = leader_client.reallocate_remaining(
+                remaining,
+                self._coalition_agent_dicts(members, fleet),
+                distance_matrix.tolist(),
+                cqi_matrix.tolist(),
+                scope_to_managed=False,
+            )
+        else:
+            sliced_agents, agent_id_order, sliced_dist, sliced_cqi = self.slice_coalition_inputs(
+                members, fleet, distance_matrix, cqi_matrix
+            )
+            cid_val = coalition.get("coalition_id")
+            exp_cids = [int(cid_val)] if cid_val is not None else None
+            proposal = leader_client.reallocate_remaining(
+                remaining,
+                sliced_agents,
+                sliced_dist.tolist(),
+                sliced_cqi.tolist(),
+                scope_to_managed=False,
+                expected_coalition_ids=exp_cids,
+                agent_order=agent_id_order,
+            )
 
         if not proposal:
             return coalition
@@ -304,13 +353,24 @@ class PostSwitchReallocator:
             if updated:
                 return updated
 
-        new_coalitions = self.device_llm.reallocate_remaining(
-            remaining,
-            fleet.to_dict_list(),
-            distance_matrix.tolist(),
-            cqi_matrix.tolist(),
-            scope_to_managed=False,
-        )
+        if bool(self.device_llm.config.get("use_mock", True)):
+            new_coalitions = self.device_llm.reallocate_remaining(
+                remaining,
+                fleet.to_dict_list(),
+                distance_matrix.tolist(),
+                cqi_matrix.tolist(),
+                scope_to_managed=False,
+            )
+        else:
+            new_coalitions = self.device_llm.reallocate_remaining(
+                remaining,
+                fleet.to_dict_list(),
+                distance_matrix.tolist(),
+                cqi_matrix.tolist(),
+                scope_to_managed=False,
+                agent_order=[a.agent_id for a in fleet.agents],
+                require_nonempty_subtasks_coverage=bool(remaining),
+            )
         if not new_coalitions:
             new_coalitions = self._algorithmic_reallocate(
                 subtasks, fleet, coalitions, distance_matrix, cqi_matrix

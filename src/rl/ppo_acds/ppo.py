@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any
 
 import numpy as np
@@ -73,6 +74,14 @@ def ppo_update(
     model.train()
     if ref_model is not None:
         ref_model.eval()
+
+    effective_lr = float(optimizer.param_groups[0]["lr"]) if optimizer.param_groups else 0.0
+    if effective_lr <= 0.0:
+        print(
+            f"[PPO-UPDATE][WARN] effective_lr={effective_lr:.6g} <= 0.0; "
+            "optimizer steps will not update model parameters."
+        )
+    pre_params = [p.detach().clone() for p in model.parameters()]
 
     n_total = len(batch.obs)
     obs_norm = norm.normalize(batch.obs)
@@ -172,6 +181,11 @@ def ppo_update(
     with torch.no_grad():
         val_pred = model.get_value(obs_t).numpy()
     ev = explained_variance(val_pred, batch.returns)
+    param_sq_delta = 0.0
+    for p, pre_p in zip(model.parameters(), pre_params):
+        diff = p.detach() - pre_p
+        param_sq_delta += float((diff * diff).sum().item())
+    param_update_norm = float(math.sqrt(param_sq_delta))
 
     return {
         "policy_loss": float(np.mean(pg_losses)) if pg_losses else 0.0,
@@ -182,4 +196,7 @@ def ppo_update(
         "clip_fraction": float(np.mean(clip_fracs)) if clip_fracs else 0.0,
         "explained_variance": ev,
         "early_stopped": 1.0 if early_stopped else 0.0,
+        "effective_lr": effective_lr,
+        "param_update_norm": param_update_norm,
+        "weights_changed": 1.0 if param_update_norm > 0.0 else 0.0,
     }
