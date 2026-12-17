@@ -212,11 +212,13 @@ def _merge_llm_counters(dst: dict[str, Any], src: dict[str, Any]) -> None:
             "measured_total_tokens",
             "estimated_total_tokens",
         ):
-            d_dst[dk] += int(d_stats.get(dk, 0))
+            d_dst[dk] = int(d_dst.get(dk, 0)) + int(d_stats.get(dk, 0))
+        d_op_counts = d_dst.setdefault("operation_counts", {})
         for op, cnt in (d_stats.get("operation_counts") or {}).items():
-            d_dst["operation_counts"][op] = d_dst["operation_counts"].get(op, 0) + int(cnt)
+            d_op_counts[op] = int(d_op_counts.get(op, 0)) + int(cnt)
+        d_op_fb = d_dst.setdefault("operation_fallbacks", {})
         for op, cnt in (d_stats.get("operation_fallbacks") or {}).items():
-            d_dst["operation_fallbacks"][op] = d_dst["operation_fallbacks"].get(op, 0) + int(cnt)
+            d_op_fb[op] = int(d_op_fb.get(op, 0)) + int(cnt)
 
     p_rate, d_rate = compute_fallback_rates(dst)
     dst["fallback_rate"] = p_rate
@@ -420,6 +422,10 @@ def _write_manifest(
             "best_iteration": int(best_iter),
             "best_val_summary": best_val_summary,
             "latest_iteration_row": log_rows[-1] if log_rows else None,
+            "latest_effective_lr": (log_rows[-1].get("lr") if log_rows else None),
+            "latest_entropy_coef": (log_rows[-1].get("entropy_coef") if log_rows else None),
+            "latest_param_update_norm": (log_rows[-1].get("param_update_norm") if log_rows else None),
+            "latest_weights_changed": (log_rows[-1].get("weights_changed") if log_rows else None),
         },
         "llm_verification_counters": dict(llm_counters),
         "provider_vs_fallback_summary": provider_vs_fallback_summary,
@@ -615,6 +621,7 @@ def _resolve_scheduler_on_resume(
     last_completed_iter: int,
     reset_optimizer: bool = False,
     resume_lr: float | None = None,
+    resume_entropy_start: float | None = None,
 ) -> tuple[dict[str, Any], bool]:
     sched = state.get("scheduler_state")
     if not isinstance(sched, dict):
@@ -655,6 +662,24 @@ def _resolve_scheduler_on_resume(
         if effective_resume_lr <= 0.0:
             raise ValueError(f"Resume LR must be > 0 when resetting optimizer, got {effective_resume_lr}")
         target_changed = int(new_target) != prev_target
+        if resume_entropy_start is not None:
+            if float(resume_entropy_start) < 0.0:
+                raise ValueError(f"Resume entropy start must be >= 0, got {resume_entropy_start}")
+            start_ent = float(resume_entropy_start)
+            ent_anchor = int(last_completed_iter)
+            ent_mode = "fresh"
+            last_ent = float(resume_entropy_start)
+        elif target_changed:
+            start_ent = float(sched["last_entropy"])
+            ent_anchor = int(last_completed_iter)
+            ent_mode = "continue"
+            last_ent = float(sched["last_entropy"])
+        else:
+            start_ent = float(sched.get("start_entropy", hp.entropy_coef_start))
+            ent_anchor = int(sched.get("ent_anchor_iter", sched.get("anchor_iter", 0)))
+            ent_mode = str(sched.get("ent_mode", "fresh" if int(sched.get("anchor_iter", 0)) <= 0 else "continue"))
+            last_ent = float(sched["last_entropy"])
+
         reset_sched = {
             "anchor_iter": int(last_completed_iter),
             "target_iterations": int(new_target),
@@ -662,13 +687,14 @@ def _resolve_scheduler_on_resume(
             "end_lr": 0.0,
             "lr_anchor_iter": int(last_completed_iter),
             "lr_mode": "fresh",
-            "start_entropy": float(sched["last_entropy"]) if target_changed else float(sched.get("start_entropy", hp.entropy_coef_start)),
+            "start_entropy": start_ent,
             "end_entropy": float(hp.entropy_coef_end),
-            "ent_anchor_iter": int(last_completed_iter) if target_changed else int(sched.get("ent_anchor_iter", sched.get("anchor_iter", 0))),
-            "ent_mode": "continue" if target_changed else str(sched.get("ent_mode", "fresh" if int(sched.get("anchor_iter", 0)) <= 0 else "continue")),
+            "ent_anchor_iter": ent_anchor,
+            "ent_mode": ent_mode,
             "last_lr": effective_resume_lr,
-            "last_entropy": float(sched["last_entropy"]),
+            "last_entropy": last_ent,
             "optimizer_reset_count": int(sched.get("optimizer_reset_count", 0)) + 1,
+            "last_optimizer_reset_iter": int(last_completed_iter),
         }
         return reset_sched, True
 
@@ -848,6 +874,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Explicit positive initial LR to use with --resume-reset-optimizer (defaults to configured LR).",
     )
+    parser.add_argument(
+        "--resume-entropy-start",
+        type=float,
+        default=None,
+        help="Explicit starting entropy coefficient (>= 0) when recovering with --resume-reset-optimizer.",
+    )
 
     # Real-LLM controls
     parser.add_argument("--real-llm", action="store_true", help="Use real NVIDIA + vLLM inference.")
@@ -888,6 +920,11 @@ def main() -> int:
             raise ValueError("--resume-lr requires --resume-reset-optimizer.")
         if float(args.resume_lr) <= 0.0:
             raise ValueError(f"--resume-lr must be > 0.0, got {args.resume_lr}")
+    if args.resume_entropy_start is not None:
+        if not args.resume_reset_optimizer:
+            raise ValueError("--resume-entropy-start requires --resume-reset-optimizer.")
+        if float(args.resume_entropy_start) < 0.0:
+            raise ValueError(f"--resume-entropy-start must be >= 0.0, got {args.resume_entropy_start}")
 
     if args.val_seeds_count < 1 or args.val_seeds_count > len(VAL_SEEDS):
         raise ValueError(f"--val-seeds-count must be in [1, {len(VAL_SEEDS)}], got {args.val_seeds_count}")
@@ -1110,9 +1147,14 @@ def main() -> int:
                 "approx_kl",
                 "kl_ref",
                 "entropy",
+                "entropy_coef",
+                "policy_loss",
+                "value_loss",
                 "clip_fraction",
                 "explained_variance",
                 "lr",
+                "param_update_norm",
+                "weights_changed",
                 "val_success",
                 "val_delta_pp",
             ]
@@ -1172,7 +1214,9 @@ def main() -> int:
                     last_completed_iter=last_completed_iter,
                     reset_optimizer=bool(args.resume_reset_optimizer),
                     resume_lr=args.resume_lr,
+                    resume_entropy_start=args.resume_entropy_start,
                 )
+                next_lr_preview, next_ent_preview = _compute_schedule_values(scheduler_state, start_iter)
 
                 print("[RESUME] Existing checkpoint detected")
                 print(f"[RESUME] Previous completed iteration: {last_completed_iter}")
@@ -1183,22 +1227,32 @@ def main() -> int:
                     rem_iters = max(1, int(args.iterations) - last_completed_iter)
                     print(
                         f"[RESUME] Optimizer reset: preserved Actor-Critic weights, reset Adam state, "
-                        f"fresh LR schedule start_lr={scheduler_state['start_lr']:.7g} over {rem_iters} remaining iterations"
+                        f"fresh LR schedule start_lr={scheduler_state['start_lr']:.7g}, "
+                        f"entropy_start={scheduler_state['start_entropy']:.7g} over {rem_iters} remaining iterations"
                     )
+                    if float(scheduler_state.get("last_entropy", 0.0)) <= 0.0 and args.resume_entropy_start is None:
+                        print(
+                            "[RESUME][WARN] Saved scheduler last_entropy=0.0; pass --resume-entropy-start "
+                            f"{hp.entropy_coef_start} to re-enable entropy exploration."
+                        )
                     print("[RESUME] RNG states and normalizer restored")
                 else:
                     print("[RESUME] Optimizer and RNG states restored")
-                    if float(scheduler_state.get("last_lr", 0.0)) <= 0.0:
-                        print(
-                            "[RESUME][WARN] Saved scheduler last_lr=0.0; ordinary resume keeps LR=0.0. "
-                            "Pass --resume-reset-optimizer (and optional --resume-lr) to reinitialize Adam and LR schedule."
+                    if next_lr_preview <= 0.0 or float(scheduler_state.get("last_lr", 0.0)) <= 0.0:
+                        raise RuntimeError(
+                            f"Refusing ordinary resume with effective LR={next_lr_preview:.6g} <= 0.0 "
+                            f"(saved last_lr={scheduler_state.get('last_lr')}). "
+                            f"Pass --resume-reset-optimizer --resume-lr {hp.lr} "
+                            f"--resume-entropy-start {hp.entropy_coef_start} once to recover optimizer and schedules "
+                            "while preserving model weights."
                         )
                 print("[RESUME] Previous training logs preserved")
                 if rebased:
                     print(
                         f"[RESUME] Schedule updated: anchor={scheduler_state['lr_anchor_iter']}, "
                         f"mode={scheduler_state['lr_mode']}, "
-                        f"start_lr={scheduler_state['start_lr']:.7g}, start_entropy={scheduler_state['start_entropy']:.7g} "
+                        f"start_lr={scheduler_state['start_lr']:.7g}, start_entropy={scheduler_state['start_entropy']:.7g}, "
+                        f"next_lr={next_lr_preview:.7g}, next_entropy={next_ent_preview:.7g} "
                         f"-> target={args.iterations}"
                     )
             else:
@@ -1272,6 +1326,11 @@ def main() -> int:
 
                 for it in range(start_iter, end_iter + 1):
                     cur_lr, cur_ent = _compute_schedule_values(scheduler_state, it)
+                    if cur_lr <= 0.0:
+                        raise RuntimeError(
+                            f"Refusing to run PPO iteration {it} with effective_lr={cur_lr:.6g} <= 0.0. "
+                            "Pass --resume-reset-optimizer (with --resume-lr / --resume-entropy-start) once to recover."
+                        )
                     for pg in optimizer.param_groups:
                         pg["lr"] = cur_lr
                     scheduler_state["last_lr"] = float(cur_lr)
@@ -1399,6 +1458,12 @@ def main() -> int:
                             f"lr={stats['effective_lr']:.7g} param_delta={stats['param_update_norm']:.3e}"
                         )
 
+                    if int(batch.ppo_mask.sum()) > 0 and float(stats["effective_lr"]) > 0.0 and float(stats["param_update_norm"]) <= 0.0:
+                        print(
+                            f"[PPO-DIAG][WARN] it={it} effective_lr={stats['effective_lr']:.7g} > 0 "
+                            f"with {int(batch.ppo_mask.sum())} PPO-zone samples produced param_update_norm=0.0"
+                        )
+
                     log_rows.append(
                         {
                             "iteration": it,
@@ -1413,9 +1478,14 @@ def main() -> int:
                             "approx_kl": round(stats["approx_kl"], 6),
                             "kl_ref": round(stats["kl_ref"], 6),
                             "entropy": round(stats["entropy"], 5),
+                            "entropy_coef": round(float(cur_ent), 7),
+                            "policy_loss": round(stats["policy_loss"], 6),
+                            "value_loss": round(stats["value_loss"], 6),
                             "clip_fraction": round(stats["clip_fraction"], 5),
                             "explained_variance": round(stats["explained_variance"], 5),
-                            "lr": round(cur_lr, 7),
+                            "lr": round(float(stats["effective_lr"]), 7),
+                            "param_update_norm": round(float(stats["param_update_norm"]), 8),
+                            "weights_changed": int(stats["weights_changed"] > 0.5),
                             "val_success": val_succ_str,
                             "val_delta_pp": val_delta_str,
                         }

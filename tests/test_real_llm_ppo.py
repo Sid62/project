@@ -568,3 +568,116 @@ def test_parse_fallback_policy_and_attribution(monkeypatch, tmp_path):
     assert eval_res["status"] == "REAL_WITH_PARSE_FALLBACKS"
     assert eval_res["valid_real_eval"] is False
     assert eval_res["accepted_real_eval"] is True
+
+
+def test_nvidia_reasoning_control_token_override_and_empty_retries(monkeypatch, capsys, tmp_path):
+    """NVIDIA API requests disable thinking, override 256 token cap with 1024, retry empty responses & log diagnostics cleanly."""
+    import dataclasses
+    from types import SimpleNamespace
+    from src.config import get_llm_config, get_thresholds
+
+    secret = "nvapi-SUPER-SECRET-SHOULD-NOT-LEAK"
+    monkeypatch.setenv("NVIDIA_API_KEY", secret)
+
+    llm_cfg = dict(get_llm_config())
+    llm_cfg["cache_dir"] = str(tmp_path / "cache")
+    th = get_thresholds()
+    rc = dataclasses.replace(CONFIGS["A5"], cache_responses=False).to_run_config(
+        llm_cfg=llm_cfg, thresholds=th, scenario="logistics", seed=1
+    )
+    assert rc.max_completion_tokens == 256  # unrelated RL threshold preserved
+
+    client = CloudLLMClient(
+        config={
+            **llm_cfg,
+            "use_mock": False,
+            "cache_responses": False,
+            "cloud": {
+                **llm_cfg["cloud"],
+                "provider": "nvidia",
+                "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "max_tokens": 1024,
+                "enable_thinking": False,
+                "override_constrained_max_tokens": True,
+            },
+        },
+        run_config=rc,
+        max_retries=3,
+        backoff_base=0.0,
+    )
+    client.set_step(0)
+    client.configure_experiment_context("logistics", "A5", "oscillatory", 1670)
+
+    seen_kwargs: list[dict] = []
+
+    def _make_resp(content, finish_reason="stop", reasoning=None, p_tok=50, c_tok=256):
+        msg = SimpleNamespace(content=content, reasoning_content=reasoning)
+        choice = SimpleNamespace(message=msg, finish_reason=finish_reason)
+        usage = SimpleNamespace(prompt_tokens=p_tok, completion_tokens=c_tok, total_tokens=p_tok + c_tok)
+        return SimpleNamespace(choices=[choice], usage=usage)
+
+    # 1. Empty responses with reasoning_content trigger retries (never substitute reasoning as answer), then 3rd succeeds
+    responses = [
+        _make_resp(None, finish_reason="length", reasoning='{"assignments":{"T_0":["uav_0"]}}', c_tok=1024),
+        _make_resp("", finish_reason="length", reasoning="thinking...", c_tok=1024),
+        _make_resp('{"assignments": {"T_0": ["uav_0"]}}', finish_reason="stop", c_tok=20),
+    ]
+
+    fake_openai_client = MagicMock()
+
+    def _create(**kwargs):
+        seen_kwargs.append(dict(kwargs))
+        return responses[len(seen_kwargs) - 1]
+
+    fake_openai_client.chat.completions.create.side_effect = _create
+    client._client = fake_openai_client
+    client._client_provider = "nvidia"
+
+    out = client.complete("Decompose tasks", caller="decompose")
+    assert out == '{"assignments": {"T_0": ["uav_0"]}}'
+    assert len(seen_kwargs) == 3
+    assert seen_kwargs[0]["max_tokens"] == 1024  # provider override beat thresholds 256!
+    assert seen_kwargs[0]["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert client.usage.cloud_network_calls == 3
+    assert client.usage.cloud_failed_attempts == 2
+    assert client.usage.retried_calls == 1
+    assert client.usage.cloud_api_calls == 1
+
+    # 2. All 3 attempts returning empty content exhausts retries with accurate counts & diagnostics
+    fail_client = CloudLLMClient(
+        config=dict(client.config),
+        run_config=rc,
+        max_retries=3,
+        backoff_base=0.0,
+    )
+    fail_client.set_step(0)
+    fail_client.configure_experiment_context("logistics", "A5", "oscillatory", 1670)
+    fake_fail_openai = MagicMock()
+    fake_fail_openai.chat.completions.create.return_value = _make_resp(
+        "", finish_reason="length", reasoning="cut off thinking", p_tok=120, c_tok=1024
+    )
+    fail_client._client = fake_fail_openai
+    fail_client._client_provider = "nvidia"
+
+    capsys.readouterr()
+    with pytest.raises(ExperimentFailed) as exc_info:
+        fail_client.complete("Decompose tasks", caller="decompose")
+
+    stdout = capsys.readouterr().out
+    assert secret not in stdout
+    rep = exc_info.value.report
+    assert rep.actual_attempts == 3
+    assert rep.retry_count == 2  # 3 actual attempts = 1 initial + 2 retries
+    assert rep.failure_reason == "EmptyCloudResponseTruncated"
+    assert fail_client.usage.cloud_network_calls == 3
+    assert fail_client.usage.cloud_failed_attempts == 3
+    diag = rep.cloud_diagnostics
+    assert diag["provider"] == "nvidia"
+    assert diag["model"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
+    assert diag["effective_max_tokens"] == 1024
+    assert diag["finish_reason"] == "length"
+    assert diag["prompt_tokens"] == 120
+    assert diag["completion_tokens"] == 1024
+    assert diag["empty_visible_content"] is True
+    assert diag["has_reasoning_content"] is True
+

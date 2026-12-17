@@ -45,7 +45,9 @@ def verify_cloud_llm(
             "base_url": base_url,
             "model": model,
             "temperature": 0.0,
-            "max_tokens": 64,
+            "max_tokens": 1024,
+            "enable_thinking": False,
+            "override_constrained_max_tokens": True,
             "timeout": 60,
         },
         "device": {
@@ -84,6 +86,7 @@ def verify_cloud_llm(
         "model": model,
         "base_url": base_url,
         "response_preview": resp.strip()[:120],
+        "diagnostics": dict(getattr(client, "_last_cloud_call_diagnostics", None) or {}),
         "successful_calls": int(u.successful_calls),
         "cloud_api_calls": int(u.cloud_api_calls),
         "measured_tokens": int(u.measured_total_tokens),

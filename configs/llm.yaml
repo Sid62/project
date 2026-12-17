@@ -6,6 +6,8 @@ cloud:
   model: nvidia/nemotron-3.5-lightning-30b-a3b
   temperature: 0.0
   max_tokens: 1024
+  enable_thinking: false
+  override_constrained_max_tokens: true
   timeout: 420
 
 #cloud:

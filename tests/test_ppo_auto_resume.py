@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import csv
 import json
 import sys
@@ -480,8 +481,12 @@ def test_checkpoint_extension_2_to_40_schedule_continuity_and_notebook(monkeypat
         c29 = "".join(nb["cells"][29]["source"])
         c33 = "".join(nb["cells"][33]["source"])
         assert "checkpoints/ppo_real_smoke/seed_" in c29
-        assert '"--iterations", "40"' in c29
-        assert '"--iterations-per-run", "2"' in c29
+        assert "TOTAL_ITERATIONS = 40" in c29
+        assert "ITERATIONS_PER_RUN = 2" in c29
+        assert '"--iterations", str(TOTAL_ITERATIONS)' in c29
+        assert '"--iterations-per-run", str(ITERATIONS_PER_RUN)' in c29
+        assert '"--resume-reset-optimizer"' in c29
+        assert '"--resume-entropy-start"' in c29
         assert '"--bc-seeds", "1"' in c29
         assert '"--val-seeds-count", "2"' in c29
         assert '"--episodes-per-iter", "3"' in c29
@@ -553,14 +558,13 @@ def test_resume_zero_lr_checkpoint_with_fresh_optimizer_preserves_weights_and_up
     saved_sample_rng = st10["sample_rng_state"]
     saved_update_rng = st10["update_rng_state"]
 
-    # 1. Ordinary resume WITHOUT --resume-reset-optimizer must NOT silently alter LR=0.0
+    # 1. Ordinary resume WITHOUT --resume-reset-optimizer must REFUSE to continue with LR=0.0 (zero API waste)
     ord_dir = tmp_path / "ord_copy"
     ord_dir.mkdir(parents=True, exist_ok=True)
     for item in out_dir.iterdir():
         if item.is_file():
             (ord_dir / item.name).write_bytes(item.read_bytes())
 
-    capsys.readouterr()
     monkeypatch.setattr(
         sys,
         "argv",
@@ -579,16 +583,16 @@ def test_resume_zero_lr_checkpoint_with_fresh_optimizer_preserves_weights_and_up
             "--out", str(ord_dir),
         ],
     )
-    assert train_cli.main() == 0
-    ord_out = capsys.readouterr().out
-    assert "Saved scheduler last_lr=0.0" in ord_out
-    with open(ord_dir / "train_log.csv", encoding="utf-8") as f:
-        ord_rows = list(csv.DictReader(f))
-    assert float(ord_rows[-1]["lr"]) == pytest.approx(0.0, abs=1e-12)
+    with patch.object(train_cli, "run_tasks", side_effect=AssertionError("Zero-LR resume must fail before rollouts!")), \
+         pytest.raises(RuntimeError, match="effective LR=0 <= 0.0"):
+        train_cli.main()
 
-    # 2. Explicit --resume-reset-optimizer --resume-lr 0.00024 over iterations 11..16 (run 11..12 first)
+    # 2. Explicit --resume-reset-optimizer --resume-lr 0.0003 --resume-entropy-start 0.01 over iterations 11..16
     with pytest.raises(ValueError, match="--resume-reset-optimizer"):
-        monkeypatch.setattr(sys, "argv", base_argv + ["--resume-lr", "0.00024"])
+        monkeypatch.setattr(sys, "argv", base_argv + ["--resume-lr", "0.0003"])
+        train_cli.main()
+    with pytest.raises(ValueError, match="--resume-reset-optimizer"):
+        monkeypatch.setattr(sys, "argv", base_argv + ["--resume-entropy-start", "0.01"])
         train_cli.main()
 
     pre_update_weights_seen: list[dict[str, Any]] = []
@@ -626,14 +630,16 @@ def test_resume_zero_lr_checkpoint_with_fresh_optimizer_preserves_weights_and_up
                 "--max-steps", "12",
                 "--scenarios", "logistics",
                 "--resume-reset-optimizer",
-                "--resume-lr", "0.00024",
+                "--resume-lr", "0.0003",
+                "--resume-entropy-start", "0.01",
                 "--out", str(out_dir),
             ],
         )
         assert train_cli.main() == 0
 
     res_out = capsys.readouterr().out
-    assert "pre_update effective_lr=0.00024" in res_out
+    assert "pre_update effective_lr=0.0003" in res_out
+    assert "entropy_coef=0.01" in res_out
     assert "param_delta=" in res_out
 
     # Preserved restored weights identically before iteration 11 update, and fresh Adam state
@@ -644,17 +650,19 @@ def test_resume_zero_lr_checkpoint_with_fresh_optimizer_preserves_weights_and_up
 
     # Positive LR and actual model parameter change verified
     assert len(update_stats_seen) == 2
-    assert update_stats_seen[0]["effective_lr"] == pytest.approx(0.00024, abs=1e-9)
-    assert update_stats_seen[1]["effective_lr"] == pytest.approx(0.00020, abs=1e-9)
+    assert update_stats_seen[0]["effective_lr"] == pytest.approx(0.0003, abs=1e-9)
+    assert update_stats_seen[1]["effective_lr"] == pytest.approx(0.00025, abs=1e-9)
     assert update_stats_seen[0]["param_update_norm"] > 0.0
     assert update_stats_seen[0]["weights_changed"] == 1.0
 
     st12 = torch.load(out_dir / "trainer_state_last.pt", map_location="cpu", weights_only=False)
     assert st12["iteration"] == 12
     assert st12["scheduler_state"]["lr_mode"] == "fresh"
+    assert st12["scheduler_state"]["ent_mode"] == "fresh"
     assert st12["scheduler_state"]["lr_anchor_iter"] == 10
     assert st12["scheduler_state"]["optimizer_reset_count"] == 1
     assert float(st12["scheduler_state"]["last_lr"]) > 0.0
+    assert float(st12["scheduler_state"]["last_entropy"]) > 0.0
     for k, ref_tensor in saved_ref_weights.items():
         assert torch.equal(st12["ref_model_state_dict"][k], ref_tensor)
     assert st12["norm_state"]["count"] >= saved_norm_state["count"]
@@ -662,7 +670,7 @@ def test_resume_zero_lr_checkpoint_with_fresh_optimizer_preserves_weights_and_up
     assert st12["update_rng_state"] != saved_update_rng
     assert any(not torch.equal(st12["model_state_dict"][k], saved_weights[k]) for k in saved_weights)
 
-    # 3. Continue remaining iterations 13..16 normally (no reset flag needed) and stay positive through 16
+    # 3. Continue remaining iterations 13..16 normally (NO reset flag -> optimizer NOT reset again)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -683,13 +691,153 @@ def test_resume_zero_lr_checkpoint_with_fresh_optimizer_preserves_weights_and_up
     )
     assert train_cli.main() == 0
 
+    st16 = torch.load(out_dir / "trainer_state_last.pt", map_location="cpu", weights_only=False)
+    assert st16["scheduler_state"]["optimizer_reset_count"] == 1  # NOT incremented on subsequent sessions
+
     with open(out_dir / "train_log.csv", encoding="utf-8") as f:
         rows_1_16 = list(csv.DictReader(f))
     assert [int(r["iteration"]) for r in rows_1_16] == list(range(1, 17))
     resumed_lrs = [float(r["lr"]) for r in rows_1_16[10:16]]
-    expected_lrs = [0.00024 * (6 - k) / 6.0 for k in range(6)]
+    expected_lrs = [0.0003 * (6 - k) / 6.0 for k in range(6)]
+    resumed_ents = [float(r["entropy_coef"]) for r in rows_1_16[10:16]]
+    expected_ents = [0.01 * (6 - k) / 6.0 for k in range(6)]
     for got, exp in zip(resumed_lrs, expected_lrs):
         assert got == pytest.approx(exp, abs=1e-7)
         assert got > 0.0
+    for got_e, exp_e in zip(resumed_ents, expected_ents):
+        assert got_e == pytest.approx(exp_e, abs=1e-7)
+    for row in rows_1_16[10:16]:
+        assert float(row["param_update_norm"]) > 0.0
+        assert int(row["weights_changed"]) == 1
+        assert "policy_loss" in row and row["policy_loss"] != ""
+        assert "value_loss" in row and row["value_loss"] != ""
+
+
+def test_checkpoint_compatibility_nvidia_tokens_vs_acds_thresholds():
+    """NVIDIA completion token changes preserve RL compatibility; ACDS/C1 threshold changes are rejected."""
+    pytest.importorskip("torch")
+    from experiments import train_ppo_acds as train_cli
+    from src.config import get_thresholds
+    from src.rl.ppo_acds.policy import compute_thresholds_hash
+
+    th_base = copy.deepcopy(get_thresholds())
+    th_token_mod = copy.deepcopy(th_base)
+    th_token_mod["optimizations"]["constrained_output"]["max_completion_tokens"] = 1024
+    assert compute_thresholds_hash(th_token_mod) == compute_thresholds_hash(th_base)
+
+    th_c1_mod = copy.deepcopy(th_base)
+    th_c1_mod["C1"] = float(th_base["C1"]) + 10.0
+    assert compute_thresholds_hash(th_c1_mod) != compute_thresholds_hash(th_base)
+
+    th_acds_mod = copy.deepcopy(th_base)
+    th_acds_mod["acds"]["cqi_crossover"] = 0.55
+    assert compute_thresholds_hash(th_acds_mod) != compute_thresholds_hash(th_base)
+
+    # Existing real-smoke checkpoint remains compatible with current repository thresholds
+    ckpt_dir = Path(__file__).resolve().parent.parent / "checkpoints" / "ppo_real_smoke" / "seed_42"
+    if (ckpt_dir / "trainer_state_last.pt").exists():
+        import torch
+        st = torch.load(ckpt_dir / "trainer_state_last.pt", map_location="cpu", weights_only=False)
+        args = train_cli.build_arg_parser().parse_args([
+            "--real-llm", "--seed", "42", "--bc-seeds", "1", "--val-seeds-count", "2",
+            "--iterations", "40", "--iterations-per-run", "2", "--episodes-per-iter", "3",
+            "--eval-interval", "1", "--max-steps", "20", "--out", str(ckpt_dir),
+        ])
+        sig = train_cli._build_run_config_signature(
+            args=args,
+            active_scenarios=("logistics", "inspection", "search_rescue"),
+            val_seeds=[5001, 5002],
+            hp=train_cli.PPOHyperparams.from_thresholds(th_base),
+            th_hash=compute_thresholds_hash(th_base),
+            real_llm_config={
+                "cloud_provider": args.cloud_provider,
+                "cloud_model": args.cloud_model,
+                "cloud_base_url": args.cloud_base_url,
+                "device_provider": args.device_provider,
+                "device_model": args.device_model,
+                "max_fallback_rate": 0.0,
+            },
+        )
+        saved_target = train_cli._verify_resume_compatibility(st, sig, out_dir=ckpt_dir)
+        assert saved_target == 10
+
+        bad_sig = dict(sig, thresholds_hash=compute_thresholds_hash(th_c1_mod))
+        with pytest.raises(ValueError, match="thresholds_hash"):
+            train_cli._verify_resume_compatibility(st, bad_sig, out_dir=ckpt_dir)
+
+
+def test_real_smoke_seed42_copy_recovers_to_iter_11_12_then_13_14(monkeypatch, tmp_path):
+    """End-to-end mocked-transport recovery on a copy of checkpoints/ppo_real_smoke/seed_42 (without altering original)."""
+    torch = pytest.importorskip("torch")
+    from experiments import train_ppo_acds as train_cli
+    from src.llm.cloud_llm_client import CloudLLMClient
+    from src.llm.device_llm_client import DeviceLLMClient
+    from tests.test_real_llm_ppo import _fake_cloud_api, _fake_vllm_call
+
+    src_dir = Path(__file__).resolve().parent.parent / "checkpoints" / "ppo_real_smoke" / "seed_42"
+    if not (src_dir / "trainer_state_last.pt").exists():
+        pytest.skip("checkpoints/ppo_real_smoke/seed_42 not present")
+
+    copy_dir = tmp_path / "seed_42_copy"
+    copy_dir.mkdir(parents=True, exist_ok=True)
+    for item in src_dir.iterdir():
+        if item.is_file():
+            (copy_dir / item.name).write_bytes(item.read_bytes())
+
+    st10 = torch.load(copy_dir / "trainer_state_last.pt", map_location="cpu", weights_only=False)
+    w10 = {k: v.clone() for k, v in st10["model_state_dict"].items()}
+
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-test-recovery-secret")
+    rec_argv = [
+        "train_ppo_acds.py",
+        "--real-llm",
+        "--seed", "42",
+        "--workers", "1",
+        "--bc-seeds", "1",
+        "--val-seeds-count", "2",
+        "--iterations", "40",
+        "--iterations-per-run", "2",
+        "--episodes-per-iter", "3",
+        "--eval-interval", "1",
+        "--max-steps", "20",
+        "--vllm-base-url", "http://127.0.0.1:8000/v1",
+        "--resume-reset-optimizer",
+        "--resume-lr", "0.0003",
+        "--resume-entropy-start", "0.01",
+        "--out", str(copy_dir),
+    ]
+    with patch.object(CloudLLMClient, "_api_call", side_effect=_fake_cloud_api), \
+         patch.object(DeviceLLMClient, "_vllm_call", side_effect=_fake_vllm_call, autospec=True), \
+         patch.object(train_cli, "collect_bc_dataset", side_effect=AssertionError("BC must be skipped")), \
+         patch.object(train_cli, "train_bc", side_effect=AssertionError("BC train must be skipped")):
+        monkeypatch.setattr(sys, "argv", rec_argv)
+        assert train_cli.main() == 0
+
+        st12 = torch.load(copy_dir / "trainer_state_last.pt", map_location="cpu", weights_only=False)
+        assert st12["iteration"] == 12
+        assert st12["attempt"] == 2
+        assert st12["scheduler_state"]["optimizer_reset_count"] == 1
+        assert float(st12["scheduler_state"]["last_lr"]) > 0.0
+        assert any(not torch.equal(st12["model_state_dict"][k], w10[k]) for k in w10)
+
+        # Subsequent session runs without reset flags and keeps optimizer_reset_count == 1
+        next_argv = [a for a in rec_argv if a not in ("--resume-reset-optimizer", "--resume-lr", "0.0003", "--resume-entropy-start", "0.01")]
+        monkeypatch.setattr(sys, "argv", next_argv)
+        assert train_cli.main() == 0
+
+    st14 = torch.load(copy_dir / "trainer_state_last.pt", map_location="cpu", weights_only=False)
+    assert st14["iteration"] == 14
+    assert st14["scheduler_state"]["optimizer_reset_count"] == 1
+    with open(copy_dir / "train_log.csv", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert [int(r["iteration"]) for r in rows] == list(range(1, 15))
+    assert float(rows[10]["lr"]) == pytest.approx(0.0003, abs=1e-7)
+    assert float(rows[12]["lr"]) == pytest.approx(0.0003 * 28.0 / 30.0, abs=1e-7)
+    assert float(rows[10]["entropy_coef"]) == pytest.approx(0.01, abs=1e-7)
+    for r in rows[10:14]:
+        assert float(r["param_update_norm"]) > 0.0
+        assert int(r["weights_changed"]) == 1
+
+
 
 

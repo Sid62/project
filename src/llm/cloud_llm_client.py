@@ -19,6 +19,29 @@ def _log(msg: str) -> None:
     print(f"[LLM] {msg}")
 
 
+class CloudEmptyResponseError(RuntimeError):
+    """Raised when a cloud provider returns empty visible content or sentinel output."""
+
+    def __init__(self, diagnostics: dict[str, Any], message: str | None = None) -> None:
+        self.diagnostics = dict(diagnostics)
+        if message is None:
+            fr = diagnostics.get("finish_reason")
+            mt = diagnostics.get("effective_max_tokens")
+            has_r = diagnostics.get("has_reasoning_content")
+            if fr == "length":
+                message = (
+                    f"Cloud LLM returned empty visible content after exhausting completion budget "
+                    f"(finish_reason='length', effective_max_tokens={mt}, has_reasoning_content={has_r}). "
+                    "Increase cloud.max_tokens or disable thinking via chat_template_kwargs.enable_thinking=false."
+                )
+            else:
+                message = (
+                    f"Cloud LLM returned empty or sentinel visible content "
+                    f"(finish_reason={fr!r}, effective_max_tokens={mt}, has_reasoning_content={has_r})."
+                )
+        super().__init__(message)
+
+
 @dataclass
 class LLMUsage:
     tokens: int = 0
@@ -222,6 +245,7 @@ class CloudLLMClient:
     prompt_reduction_percent: float = field(default=0.0, init=False, repr=False)
     opt_prompt_compression: bool = field(default=True, init=False, repr=False)
     opt_constrained_output: bool = field(default=True, init=False, repr=False)
+    _last_cloud_call_diagnostics: dict[str, Any] | None = field(default=None, init=False, repr=False)
     run_config: Any | None = None
 
     def __post_init__(self) -> None:
@@ -442,6 +466,7 @@ class CloudLLMClient:
         if response == _FAILURE_SENTINEL or not str(response).strip():
             self.usage.failed_calls += 1
             self.usage.provider_failures += 1
+            diag = getattr(self, "_last_cloud_call_diagnostics", None) or {}
             report = FailureReport(
                 experiment_status="FAILED",
                 failure_reason="EmptyOrSentinelCloudResponse",
@@ -452,8 +477,10 @@ class CloudLLMClient:
                 network_profile=self.experiment_network_profile,
                 seed=self.experiment_seed,
                 simulation_step=self.current_step,
-                retry_count=self.max_retries,
+                retry_count=max(0, self.max_retries - 1),
                 exception_type="EmptyResponse",
+                actual_attempts=1,
+                cloud_diagnostics=dict(diag) if diag else None,
             )
             report.log()
             report.persist()
@@ -482,6 +509,11 @@ class CloudLLMClient:
     # Retry logic — on exhaustion, terminate the experiment. No fallback.
     # ------------------------------------------------------------------
     def _classify_error(self, e: Exception) -> str:
+        if isinstance(e, CloudEmptyResponseError):
+            fr = e.diagnostics.get("finish_reason")
+            if fr == "length":
+                return "EmptyCloudResponseTruncated"
+            return "EmptyOrSentinelCloudResponse"
         name = type(e).__name__
         low = f"{name} {e}".lower()
         if "timeout" in low:
@@ -496,39 +528,98 @@ class CloudLLMClient:
             return "JSONParseError"
         return f"UnexpectedError({name})"
 
-    def _call_with_retries(self, prompt: str, system: str) -> tuple[str, int, int, int, bool]:
-        provider = self.config.get("cloud", {}).get("provider", "unknown")
-        model = self.config.get("cloud", {}).get("model", "unknown")
-        last_err: Exception | None = None
+    def _resolve_effective_max_tokens(self) -> int:
+        cloud = self.config.get("cloud", {})
+        provider = str(cloud.get("provider", "openai")).lower()
+        provider_max = cloud.get("max_tokens")
+        constrained_max = int(getattr(self, "max_completion_tokens", 256))
+        if provider == "nvidia" and bool(cloud.get("override_constrained_max_tokens", True)):
+            if provider_max is not None:
+                return int(provider_max)
+            return max(1024, constrained_max)
+        if getattr(self, "opt_constrained_output", True):
+            return constrained_max
+        return int(provider_max if provider_max is not None else 1024)
 
-        for attempt in range(1, self.max_retries + 1):
+    def _call_with_retries(self, prompt: str, system: str) -> tuple[str, int, int, int, bool]:
+        cloud = self.config.get("cloud", {})
+        provider = cloud.get("provider", "unknown")
+        model = cloud.get("model", "unknown")
+        max_attempts = max(1, int(self.max_retries))
+        last_err: Exception | None = None
+        actual_attempts = 0
+        self._last_cloud_call_diagnostics = None
+
+        for attempt in range(1, max_attempts + 1):
+            actual_attempts = attempt
             try:
                 self.usage.cloud_network_calls += 1
                 res = self._api_call(prompt, system)
+                res_text = res[0] if isinstance(res, tuple) else res
+                if res_text == _FAILURE_SENTINEL or not str(res_text).strip():
+                    p_t = int(res[1]) if isinstance(res, tuple) and len(res) > 1 else len(prompt.split())
+                    c_t = int(res[2]) if isinstance(res, tuple) and len(res) > 2 else 0
+                    t_t = int(res[3]) if isinstance(res, tuple) and len(res) > 3 else (p_t + c_t)
+                    diag = dict(self._last_cloud_call_diagnostics or {})
+                    if not diag:
+                        diag = {
+                            "provider": provider,
+                            "model": model,
+                            "effective_max_tokens": self._resolve_effective_max_tokens(),
+                            "enable_thinking": (bool(cloud.get("enable_thinking", False)) if provider == "nvidia" else None),
+                            "finish_reason": None,
+                            "prompt_tokens": p_t,
+                            "completion_tokens": c_t,
+                            "total_tokens": t_t,
+                            "is_measured": bool(res[4]) if isinstance(res, tuple) and len(res) > 4 else False,
+                            "empty_visible_content": True,
+                            "has_reasoning_content": False,
+                        }
+                        self._last_cloud_call_diagnostics = diag
+                    raise CloudEmptyResponseError(diag)
                 if attempt > 1:
                     self.usage.retried_calls += 1
                 return res
             except Exception as e:  # noqa: BLE001 — classified below, then re-raised as ExperimentFailed
                 self.usage.cloud_failed_attempts += 1
+                if isinstance(e, CloudEmptyResponseError):
+                    self.usage.retry_tokens += int(e.diagnostics.get("total_tokens", 0))
                 last_err = e
                 reason = self._classify_error(e)
-                if attempt < self.max_retries:
+                if attempt < max_attempts:
                     delay = self.backoff_base * (2 ** (attempt - 1))
                     _log(
-                        f"Attempt {attempt}/{self.max_retries} "
+                        f"Attempt {attempt}/{max_attempts} "
                         f"Provider={provider} {reason} Retrying in {delay:g}s"
                     )
-                    time.sleep(delay)
+                    if delay > 0:
+                        time.sleep(delay)
                 else:
-                    _log(f"Attempt {attempt}/{self.max_retries} Provider={provider} {reason} exhausted")
+                    _log(f"Attempt {attempt}/{max_attempts} Provider={provider} {reason} exhausted")
 
         # All retries exhausted — this experiment is scientifically invalid
+        diag = dict(self._last_cloud_call_diagnostics or {})
+        diag["actual_attempts"] = actual_attempts
+        diag["max_attempts"] = max_attempts
         if last_err is not None:
             print(
                 "[LLM DEBUG]\n"
+                f"Provider: {provider} | Model: {model}\n"
+                f"EffectiveMaxTokens: {diag.get('effective_max_tokens', self._resolve_effective_max_tokens())}\n"
+                f"FinishReason: {diag.get('finish_reason')}\n"
+                f"EmptyVisibleContent: {diag.get('empty_visible_content')}\n"
+                f"HasReasoningContent: {diag.get('has_reasoning_content')}\n"
+                f"PromptTokens: {diag.get('prompt_tokens')} | CompletionTokens: {diag.get('completion_tokens')}\n"
+                f"ActualAttempts: {actual_attempts}/{max_attempts}\n"
                 f"Exception Type: {type(last_err).__name__}\n"
                 f"Exception Message: {last_err}"
             )
+        retries_done = max(0, actual_attempts - 1)
+        exc_type = (
+            "EmptyResponse"
+            if isinstance(last_err, CloudEmptyResponseError)
+            else (type(last_err).__name__ if last_err else "Unknown")
+        )
         report = FailureReport(
             experiment_status="FAILED",
             failure_reason=self._classify_error(last_err) if last_err else "Unknown",
@@ -539,8 +630,10 @@ class CloudLLMClient:
             network_profile=self.experiment_network_profile,
             seed=self.experiment_seed,
             simulation_step=self.current_step,
-            retry_count=self.max_retries,
-            exception_type=type(last_err).__name__ if last_err else "Unknown",
+            retry_count=retries_done,
+            exception_type=exc_type,
+            actual_attempts=actual_attempts,
+            cloud_diagnostics=diag,
         )
         report.log()
         report.persist()
@@ -550,18 +643,14 @@ class CloudLLMClient:
         raise ExperimentFailed(report) from last_err
 
     # ------------------------------------------------------------------
-    # Raw provider call — UNCHANGED signature/behavior
+    # Raw provider call
     # ------------------------------------------------------------------
     def _api_call(self, prompt: str, system: str) -> tuple[str, int, int, int, bool]:
         cloud = self.config["cloud"]
         provider = cloud.get("provider", "openai")
         client = self._get_client()
 
-        max_tok = (
-            self.max_completion_tokens
-            if getattr(self, "opt_constrained_output", True)
-            else cloud.get("max_tokens", 1024)
-        )
+        max_tok = self._resolve_effective_max_tokens()
         if provider in ("openai", "groq", "nvidia"):
             messages = []
             if system:
@@ -570,40 +659,83 @@ class CloudLLMClient:
             if provider == "groq":
                 default_model = "llama-3.3-70b-versatile"
             elif provider == "nvidia":
-                default_model = "meta/llama-3.1-8b-instruct"
+                default_model = "nvidia/nemotron-3.5-lightning-30b-a3b"
             else:
                 default_model = "gpt-4o"
-            resp = client.chat.completions.create(
-                model=cloud.get("model", default_model),
-                messages=messages,
-                max_tokens=max_tok,
-                temperature=cloud.get("temperature", 0.2),
+            model_name = cloud.get("model", default_model)
+            request_kwargs: dict[str, Any] = {
+                "model": model_name,
+                "messages": messages,
+                "max_tokens": max_tok,
+                "temperature": cloud.get("temperature", 0.2),
+            }
+            enable_thinking = False
+            if provider == "nvidia":
+                enable_thinking = bool(cloud.get("enable_thinking", False))
+                extra_body: dict[str, Any] = {
+                    "chat_template_kwargs": {
+                        "enable_thinking": enable_thinking,
+                    }
+                }
+                if enable_thinking:
+                    extra_body["thinking_token_budget"] = int(
+                        cloud.get("thinking_token_budget", cloud.get("reasoning_budget", 256))
+                    )
+                request_kwargs["extra_body"] = extra_body
+
+            resp = client.chat.completions.create(**request_kwargs)
+            choice = resp.choices[0]
+            msg = choice.message
+            raw_content = getattr(msg, "content", None)
+            text = (
+                raw_content
+                if isinstance(raw_content, str)
+                else (str(raw_content) if raw_content is not None else "")
             )
-            text = resp.choices[0].message.content or ""
+            reasoning_val = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None)
+            has_reasoning = bool(reasoning_val and str(reasoning_val).strip())
+            finish_reason = getattr(choice, "finish_reason", None)
             has_usage = bool(resp.usage and hasattr(resp.usage, "prompt_tokens") and resp.usage.prompt_tokens is not None)
             if has_usage:
-                p_tok = resp.usage.prompt_tokens
-                c_tok = resp.usage.completion_tokens or 0
-                t_tok = getattr(resp.usage, "total_tokens", p_tok + c_tok) or (p_tok + c_tok)
+                p_tok = int(resp.usage.prompt_tokens)
+                c_tok = int(resp.usage.completion_tokens or 0)
+                t_tok = int(getattr(resp.usage, "total_tokens", p_tok + c_tok) or (p_tok + c_tok))
                 is_measured = True
             else:
                 p_tok = len(prompt.split())
                 c_tok = len(text.split())
                 t_tok = p_tok + c_tok
                 is_measured = False
+            diag = {
+                "provider": provider,
+                "model": str(model_name),
+                "effective_max_tokens": int(max_tok),
+                "enable_thinking": (enable_thinking if provider == "nvidia" else None),
+                "finish_reason": finish_reason,
+                "prompt_tokens": int(p_tok),
+                "completion_tokens": int(c_tok),
+                "total_tokens": int(t_tok),
+                "is_measured": bool(is_measured),
+                "empty_visible_content": not bool(text.strip()),
+                "has_reasoning_content": bool(has_reasoning),
+            }
+            self._last_cloud_call_diagnostics = diag
+            if text == _FAILURE_SENTINEL or not text.strip():
+                raise CloudEmptyResponseError(diag)
             return text, p_tok, c_tok, t_tok, is_measured
 
         elif provider == "anthropic":
+            model_name = cloud.get("model", "claude-sonnet-4-20250514")
             resp = client.messages.create(
-                model=cloud.get("model", "claude-sonnet-4-20250514"),
+                model=model_name,
                 max_tokens=max_tok,
                 messages=[{"role": "user", "content": prompt}],
             )
             text = resp.content[0].text if resp.content else ""
             has_usage = bool(resp.usage and hasattr(resp.usage, "input_tokens") and resp.usage.input_tokens is not None)
             if has_usage:
-                p_tok = resp.usage.input_tokens
-                c_tok = resp.usage.output_tokens or 0
+                p_tok = int(resp.usage.input_tokens)
+                c_tok = int(resp.usage.output_tokens or 0)
                 t_tok = p_tok + c_tok
                 is_measured = True
             else:
@@ -611,6 +743,22 @@ class CloudLLMClient:
                 c_tok = len(text.split())
                 t_tok = p_tok + c_tok
                 is_measured = False
+            diag = {
+                "provider": provider,
+                "model": str(model_name),
+                "effective_max_tokens": int(max_tok),
+                "enable_thinking": None,
+                "finish_reason": getattr(resp, "stop_reason", None),
+                "prompt_tokens": int(p_tok),
+                "completion_tokens": int(c_tok),
+                "total_tokens": int(t_tok),
+                "is_measured": bool(is_measured),
+                "empty_visible_content": not bool(str(text).strip()),
+                "has_reasoning_content": False,
+            }
+            self._last_cloud_call_diagnostics = diag
+            if text == _FAILURE_SENTINEL or not str(text).strip():
+                raise CloudEmptyResponseError(diag)
             return text, p_tok, c_tok, t_tok, is_measured
 
         raise ValueError(f"Unknown provider: {provider}")

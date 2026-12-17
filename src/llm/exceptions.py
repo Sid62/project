@@ -35,6 +35,8 @@ class FailureReport:
     response_preview: str | None = None
     http_status: int | None = None
     http_error_details: dict[str, Any] | None = None
+    actual_attempts: int | None = None
+    cloud_diagnostics: dict[str, Any] | None = None
     timestamp: str = field(
         default_factory=lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     )
@@ -55,6 +57,18 @@ class FailureReport:
                 f"\nEndpoint: {d.get('endpoint')}"
                 f"\nServedModel: {d.get('served_model_id')}"
                 f"\nPromptChars: {d.get('prompt_chars')} EstPromptTokens: {d.get('estimated_prompt_tokens')} MaxTokens: {d.get('requested_max_tokens')}"
+            )
+        if self.actual_attempts is not None:
+            extra += f"\nActualAttempts: {self.actual_attempts}"
+        if self.cloud_diagnostics:
+            cd = self.cloud_diagnostics
+            extra += (
+                f"\nModel: {cd.get('model')}"
+                f"\nEffectiveMaxTokens: {cd.get('effective_max_tokens')}"
+                f"\nFinishReason: {cd.get('finish_reason')}"
+                f"\nEmptyVisibleContent: {cd.get('empty_visible_content')}"
+                f"\nHasReasoningContent: {cd.get('has_reasoning_content')}"
+                f"\nPromptTokens: {cd.get('prompt_tokens')} CompletionTokens: {cd.get('completion_tokens')}"
             )
         if self.response_preview:
             extra += f"\nResponsePreview: {self.response_preview}"
@@ -105,6 +119,8 @@ class ExperimentFailed(Exception):
             f"step={report.simulation_step}",
             f"seed={report.seed}",
         ]
+        if report.actual_attempts is not None:
+            details.append(f"attempts={report.actual_attempts}")
         if report.domain:
             details.append(f"domain={report.domain}")
         if report.operation:
